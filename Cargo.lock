@@ -951,6 +951,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "ignore",
+ "memchr",
  "memmap2",
  "rayon",
  "vrl",

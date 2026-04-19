@@ -172,6 +172,19 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         eprintln!("Error: fold stage must follow a reading stage.");
                     }
                 }
+                Stage::Search(pattern) => {
+                    let (tx, rx) = bounded::<Event>(1000);
+                    if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("search", timing_enabled);
+                        all_stats.push(st.clone());
+                        s.spawn(move || {
+                            stages::search::search_stage(in_rx, tx, pattern, st);
+                        });
+                        event_rx_opt = Some(rx);
+                    } else {
+                        eprintln!("Error: search stage must follow a reading stage.");
+                    }
+                }
                 Stage::Discover(_) => {
                     todo!("Discover stage is planned for Phase 4.");
                 }

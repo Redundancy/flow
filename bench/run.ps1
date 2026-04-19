@@ -70,10 +70,16 @@ function Run-Scenario {
 }
 
 # --- Scenarios ---------------------------------------------------------
-# count-error: cheap substring filter over text logs.
+# count-error: cheap substring filter over text logs (VRL filter path).
 Run-Scenario count-error    text/small         small
 Run-Scenario count-error    text/medium        medium
 Run-Scenario count-error    text/large         large
+
+# search-error: same query via the SIMD search stage (memmem) — compare
+# directly against count-error to see the VRL-filter overhead.
+Run-Scenario search-error   text/small         small
+Run-Scenario search-error   text/medium        medium
+Run-Scenario search-error   text/large         large
 
 # count-all: pure discovery/open/read over many tiny JSON files.
 Run-Scenario count-all      json-small/small   small

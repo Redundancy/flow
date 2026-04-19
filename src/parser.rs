@@ -69,6 +69,11 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then_ignore(just(')').padded())
         .map(Stage::Discover);
 
+    let search_stage = text::keyword("search")
+        .padded()
+        .ignore_then(str_val.clone().padded())
+        .map(Stage::Search);
+
     let stage = choice((
         glob,
         read_lines,
@@ -77,6 +82,7 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         filter_stage,
         fold_stage,
         discover_stage,
+        search_stage,
     ));
 
     stage
