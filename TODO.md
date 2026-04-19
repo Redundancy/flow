@@ -40,6 +40,21 @@
   the SIMD search stage — a chunk of raw lines is exactly what
   `memmem::Finder` wants to scan in a tight loop.
 
+- **Stage fusion for adjacent pure-CPU stages.** A run of contiguous
+  `filter` / `map` / `search` stages has no reason to cross a channel
+  between them — they are all per-event pure functions. The compiler can
+  compose them into a single fused closure that runs `filter → map →
+  filter → map → ...` inline on each event inside one worker loop. Only
+  stages with fan-out or stateful aggregation (read, fold, explicit
+  parallel splits) need to sit on their own channel.
+  Expected wins: (1) zero channel overhead across the fused run, (2) the
+  fused body stays in registers / L1 for the whole event, and (3) VRL
+  runtime state (`Runtime`, `TimeZone`, the `Value::Object` scratch) can
+  be set up once per chunk and reused across the fused sub-pipeline.
+  Composes cleanly with the chunked-events change above: a chunk arrives
+  at a fused super-stage, the whole sub-pipeline runs over it in a tight
+  loop, and the surviving chunk emerges on the output channel.
+
 ## Other
 
 - `Stage::Discover` currently `todo!()`s — planned Phase 4.
