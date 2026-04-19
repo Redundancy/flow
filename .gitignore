@@ -1,4 +1,6 @@
 /target
 bench_data/
-.claude/
 bench/expanded/
+# Track skills but not transient agent state (worktrees, logs, etc.)
+.claude/*
+!.claude/skills/

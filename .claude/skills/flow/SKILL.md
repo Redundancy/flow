@@ -1,0 +1,147 @@
+---
+name: flow
+description: Run declarative log/file analysis pipelines with the flow DSL instead of writing Python or PowerShell. Use when the user asks to count, filter, search, parse, or aggregate data across files — especially logs, JSON / JSON-lines, and text. Safer (no arbitrary code to audit) and 3–9× faster than ad-hoc scripts for typical log workloads. TRIGGER when the user asks questions like "how many errors in these logs", "which components are slowest", "count X by Y across this directory", "find matching lines in", "parse these JSON lines and group by". SKIP when the user is debugging a single small file, the data isn't file-resident, or the task needs features flow doesn't have (sort / top-K, joins across corpora, streaming over network input).
+---
+
+# Using flow
+
+`flow` is a declarative log-analysis pipeline built into this repo. Binary lives at `./target/release/flow.exe` after `cargo build --release`. It replaces the reflex "write a Python or PowerShell script" with a short, auditable DSL. The pipeline has no loops, no imports, no subprocess spawning, and no network I/O — so the user can read any query in a few seconds and know exactly what it does.
+
+## When to invoke
+
+Reach for flow whenever the user asks you to:
+
+- Count matches or events across many files
+- Filter or extract records from JSON or JSON-lines logs
+- Group / aggregate log events by one or more fields
+- Compute per-group counts, maxes, or totals over file contents
+- Do a fast literal-substring search across a directory tree
+
+Do **not** reach for flow when:
+
+- The user wants a sort, top-K, or join across corpora (not supported yet)
+- The data isn't file-resident (stdin stream, network socket, database)
+- A single small file is involved and the user just wants to read it
+
+## Running
+
+Always prefer `--script-file` for multi-line queries — shell quoting of `--script` breaks on newlines and backslashes. Workflow:
+
+1. Write the DSL to a file (typically under `bench/expanded/` or `/tmp/`)
+2. Invoke `./target/release/flow.exe --script-file <path>`
+3. Read stdout for the fold result; stderr carries status
+
+For per-stage diagnostics set `FLOW_TIMING=1` — the pipeline prints events in/out, work time, and send/recv wait per stage on stderr.
+
+On Windows from bash, call via `cmd //C` or invoke the `.exe` directly with forward-slash paths.
+
+## Language reference
+
+One pipeline, stages joined by `|`:
+
+| Stage | Purpose |
+|---|---|
+| `glob("path")` | Parallel recursive file discovery |
+| `read_lines` | Zero-copy mmap-backed line reader |
+| `read_file` | Emit one event per whole-file payload |
+| `search "literal"` | SIMD substring filter (memchr); drops non-matches before VRL |
+| `filter { VRL }` | Keep events where VRL evaluates to true |
+| `map { VRL }` | Replace the event body with VRL's result |
+| `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
+
+Inside VRL blocks the bindings are:
+
+- `.` — the current event (or, inside `reduce`, the group's mutable state)
+- `%` — in `reduce`, the incoming event
+
+`fold by` accepts simple `.ident` paths; the `by` list can be empty (`fold by init { ... } reduce { ... }`) for a single global aggregate. For nested-field grouping, insert a `map` that lifts the field to the top level first.
+
+`init` is evaluated **once at compile time** to (a) seed every new group without re-running VRL and (b) give `reduce` a concrete Kind — so `.count + 1` type-checks and no `?? 0` fallbacks are needed. Always seed every field you plan to accumulate.
+
+## Patterns
+
+### Count occurrences of a literal pattern across text logs
+
+```
+glob("logs")
+| read_lines
+| search "ERROR"
+| fold by
+    init { .count = 0 }
+    reduce { .count = .count + 1 }
+```
+
+### Count JSON log entries by level
+
+```
+glob("logs")
+| read_lines
+| map { . = parse_json!(string!(.line)) }
+| fold by .level
+    init { .count = 0 }
+    reduce { .count = .count + 1 }
+```
+
+### Pre-filter with SIMD before JSON parse
+
+Use this pattern whenever only a small fraction of lines will match — `search` skips the parse for ~80% of lines, which is a big win:
+
+```
+glob("logs")
+| read_lines
+| search "ERROR"
+| map { . = parse_json!(string!(.line)) }
+| fold by .component
+    init { .count = 0 }
+    reduce { .count = .count + 1 }
+```
+
+### Multi-key aggregation with two counters
+
+```
+glob("logs")
+| read_lines
+| map { . = parse_json!(string!(.line)) }
+| fold by .level, .component
+    init { .count = 0, .total_latency = 0 }
+    reduce {
+      .count = .count + 1
+      .total_latency = .total_latency + (to_int(%latency_ms) ?? 0)
+    }
+```
+
+### Maximum per key alongside a count
+
+```
+fold by .component
+  init { .count = 0, .max_ms = 0 }
+  reduce {
+    .count = .count + 1
+    incoming = to_int(%latency_ms) ?? 0
+    if incoming > .max_ms { .max_ms = incoming }
+  }
+```
+
+## Gotchas
+
+- DSL string literals do **not** support escape sequences; they cannot contain `"`. Choose search patterns that don't need quotes inside.
+- `fold by` only accepts simple `.ident` paths. For nested paths, add a `map` that surfaces the field first.
+- Only `fold` emits output by default. `filter` and `map` survivors are drained silently. End every pipeline with a `fold` (even an empty-by counter) when you want visible output.
+- `init` types the `reduce` target. If you forget to seed a field in `init` but reference it in `reduce`, compilation fails — seed everything you will touch.
+- `%` in `reduce` is whatever the upstream event was: raw bytes (with `line`/`path`/`size`/`line_number` fields) if no prior `map`, or the parsed value if there is one.
+- The `search` stage only matches raw bytes. Putting `search` **after** a `map { . = parse_json!(...) }` will drop everything because the events are no longer raw.
+
+## Validating
+
+Before running a large query:
+
+1. Run against the smallest relevant subdirectory first to check the shape of the output
+2. Check the `_key` values in fold output — empty `_key: []` means the `by` list was empty; unexpected null `_key` values usually mean the field didn't exist at that nesting level
+
+If cross-verification is needed, a one-line Python reference (`sum(1 for line in open(p, 'rb') if b"ERROR" in line)`) is acceptable for a single sanity check, but don't make it the primary path.
+
+## Scaling hints
+
+- Large text corpus with a simple literal filter: use `search`, not `filter { contains(...) }`. Order of magnitude faster.
+- Many tiny files (thousands): `glob` + `read_lines` is already parallel; no special handling needed.
+- JSON-heavy workloads: put the cheapest filter upstream. A `search` or `filter { .level == "ERROR" }` before `parse_json!` saves the per-line parse cost on non-matches.
