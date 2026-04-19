@@ -1,59 +1,37 @@
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use memmap2::Mmap;
+use bytes::Bytes;
+use vrl::value::Value;
 
+/// File-level context shared by every event originating from one file.
+///
+/// `path_bytes` is allocated once when the file is discovered and then
+/// refcount-cloned into each event that quotes its path — this avoids a
+/// `to_string_lossy().into_owned()` on every single line.
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     pub path: PathBuf,
+    pub path_bytes: Bytes,
     pub size: u64,
 }
 
-/// The underlying memory of an event. Can be a memory-mapped file or a standard heap buffer.
-#[derive(Clone)]
-pub enum Payload {
-    /// A memory-mapped file, shared across threads.
-    Mmap(Arc<Mmap>),
-    /// A heap-allocated buffer, used for tiny files where mmap overhead is too high.
-    Buffer(Arc<Vec<u8>>),
-}
-
-impl Payload {
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Payload::Mmap(m) => m,
-            Payload::Buffer(b) => b.as_slice(),
-        }
+impl FileMetadata {
+    pub fn new(path: PathBuf, size: u64) -> Self {
+        let path_bytes = Bytes::from(path.to_string_lossy().into_owned());
+        Self { path, path_bytes, size }
     }
 }
 
-use vrl::value::Value;
-
-/// The data payload of an event in the pipeline.
+/// Payload of an event. Raw events carry a `Bytes` that is a refcount-
+/// sharing handle: when backed by a memory-mapped file, slicing a line
+/// out of it is a pure refcount bump; no bytes are copied. Structured
+/// events are the output of a VRL transform and own their Value tree.
 #[derive(Clone)]
 pub enum EventData {
-    /// Raw unparsed bytes referencing a memory-mapped file or buffer.
-    Raw {
-        payload: Payload,
-        range: Range<usize>,
-    },
-    /// Structured data output from a VRL transformation (e.g. parsed JSON).
+    Raw(Bytes),
     Structured(Value),
 }
 
-impl EventData {
-    /// Attempts to borrow the data as a byte slice if it is raw or a string.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            EventData::Raw { payload, range } => Some(&payload.as_slice()[range.clone()]),
-            EventData::Structured(Value::Bytes(b)) => Some(b.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-/// A pipeline event.
 #[derive(Clone)]
 pub struct Event {
     pub meta: Arc<FileMetadata>,
@@ -62,11 +40,11 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn new_raw(meta: Arc<FileMetadata>, payload: Payload, range: Range<usize>, line_number: usize) -> Self {
+    pub fn new_raw(meta: Arc<FileMetadata>, line: Bytes, line_number: usize) -> Self {
         Self {
             meta,
             line_number,
-            data: EventData::Raw { payload, range },
+            data: EventData::Raw(line),
         }
     }
 }

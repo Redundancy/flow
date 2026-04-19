@@ -5,7 +5,6 @@ use crossbeam_channel::{Receiver, Sender};
 use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
-use bytes::Bytes;
 use crate::event::{Event, EventData};
 use crate::stats::StageStats;
 
@@ -133,13 +132,15 @@ pub fn filter_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program
 
 /// Construct the Value that VRL sees as the event payload — either the parsed
 /// line wrapped in its metadata fields, or a previously structured value.
+/// Both `.line` and `.path` are zero-copy: the former shares the mmap via a
+/// refcounted `Bytes` slice, the latter shares the cached path `Bytes` from
+/// the file metadata allocated once at discovery time.
 fn build_event_value(event: &Event) -> Value {
     match &event.data {
-        EventData::Raw { payload, range } => {
-            let slice = &payload.as_slice()[range.clone()];
+        EventData::Raw(line) => {
             let mut obj = BTreeMap::new();
-            obj.insert("line".into(), Value::Bytes(Bytes::copy_from_slice(slice)));
-            obj.insert("path".into(), Value::Bytes(Bytes::from(event.meta.path.to_string_lossy().into_owned())));
+            obj.insert("line".into(), Value::Bytes(line.clone()));
+            obj.insert("path".into(), Value::Bytes(event.meta.path_bytes.clone()));
             obj.insert("size".into(), Value::Integer(event.meta.size as i64));
             obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
             Value::Object(obj)

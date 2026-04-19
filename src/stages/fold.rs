@@ -8,7 +8,6 @@ use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
 use std::collections::BTreeMap;
-use bytes::Bytes;
 use crate::event::{Event, EventData};
 use crate::stats::StageStats;
 
@@ -51,11 +50,10 @@ pub fn fold_stage(
 
                     stats.time_work(|| {
                         let mut event_value = match &event.data {
-                            EventData::Raw { payload, range } => {
-                                let slice = &payload.as_slice()[range.clone()];
+                            EventData::Raw(line) => {
                                 let mut obj = BTreeMap::new();
-                                obj.insert("line".into(), Value::Bytes(Bytes::copy_from_slice(slice)));
-                                obj.insert("path".into(), Value::Bytes(Bytes::from(event.meta.path.to_string_lossy().into_owned())));
+                                obj.insert("line".into(), Value::Bytes(line.clone()));
+                                obj.insert("path".into(), Value::Bytes(event.meta.path_bytes.clone()));
                                 obj.insert("size".into(), Value::Integer(event.meta.size as i64));
                                 obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
                                 Value::Object(obj)
@@ -113,10 +111,10 @@ pub fn fold_stage(
     for shard in shards_owned {
         let map = shard.into_inner().unwrap();
         for (key, state_val) in map {
-            let dummy_meta = Arc::new(crate::event::FileMetadata {
-                path: std::path::PathBuf::from("aggregation"),
-                size: 0,
-            });
+            let dummy_meta = Arc::new(crate::event::FileMetadata::new(
+                std::path::PathBuf::from("aggregation"),
+                0,
+            ));
 
             let mut final_obj = BTreeMap::new();
             final_obj.insert("_key".into(), Value::Array(key));
