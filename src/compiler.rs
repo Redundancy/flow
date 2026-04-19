@@ -8,6 +8,7 @@ use vrl::value::Kind;
 use crate::ast::{Pipeline, Stage};
 use crate::event::{Event, EventData, FileMetadata};
 use crate::stages;
+use crate::stats::{self, StageStats};
 
 pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
@@ -77,6 +78,9 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let timing_enabled = stats::enabled_from_env();
+    let mut all_stats: Vec<Arc<StageStats>> = Vec::new();
+
     std::thread::scope(|s| -> anyhow::Result<()> {
         // We initialize channels lazily depending on the stages.
         let (meta_tx, meta_rx) = bounded::<Arc<FileMetadata>>(1000);
@@ -87,15 +91,19 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
             match stage {
                 Stage::Glob(pattern) => {
                     let tx = meta_tx.clone();
+                    let st = StageStats::new("glob", timing_enabled);
+                    all_stats.push(st.clone());
                     s.spawn(move || {
-                        stages::glob::glob_stage(&pattern, tx);
+                        stages::glob::glob_stage(&pattern, tx, st);
                     });
                 }
                 Stage::ReadLines => {
                     let (tx, rx) = bounded::<Event>(1000);
                     if let Some(meta_in) = meta_rx_opt.take() {
+                        let st = StageStats::new("read_lines", timing_enabled);
+                        all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::read::read_lines_stage(meta_in, tx);
+                            stages::read::read_lines_stage(meta_in, tx, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -105,8 +113,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 Stage::ReadFile => {
                     let (tx, rx) = bounded::<Event>(1000);
                     if let Some(meta_in) = meta_rx_opt.take() {
+                        let st = StageStats::new("read_file", timing_enabled);
+                        all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::read::read_file_stage(meta_in, tx);
+                            stages::read::read_file_stage(meta_in, tx, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -117,8 +127,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     let program = compile_vrl(&vrl_src)?;
                     let (tx, rx) = bounded::<Event>(1000);
                     if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("map", timing_enabled);
+                        all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::transform::map_stage(in_rx, tx, Arc::new(program));
+                            stages::transform::map_stage(in_rx, tx, Arc::new(program), st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -129,8 +141,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     let program = compile_vrl(&vrl_src)?;
                     let (tx, rx) = bounded::<Event>(1000);
                     if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("filter", timing_enabled);
+                        all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::transform::filter_stage(in_rx, tx, Arc::new(program));
+                            stages::transform::filter_stage(in_rx, tx, Arc::new(program), st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -143,13 +157,15 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         let prog = compile_vrl(&expr)?;
                         by_programs.push(Arc::new(prog));
                     }
-                    
+
                     let code_program = compile_vrl_for_fold_code(&code)?;
-                    
+
                     let (tx, rx) = bounded::<Event>(1000);
                     if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("fold", timing_enabled);
+                        all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::fold::fold_stage(in_rx, tx, by_programs, Arc::new(code_program));
+                            stages::fold::fold_stage(in_rx, tx, by_programs, Arc::new(code_program), st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -193,6 +209,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
 
         Ok(())
     })?;
+
+    if timing_enabled {
+        stats::print_summary(&all_stats);
+    }
 
     Ok(())
 }

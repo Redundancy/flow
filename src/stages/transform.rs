@@ -1,67 +1,71 @@
 use std::sync::Arc;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
 use bytes::Bytes;
 use crate::event::{Event, EventData};
+use crate::stats::StageStats;
 
 /// The map stage executes a compiled VRL program against each event, transforming its payload.
-pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>) {
+pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, stats: Arc<StageStats>) {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
         for _ in 0..threads {
             let rx = rx.clone();
             let tx = tx.clone();
             let program = program.clone();
-            
+            let stats = stats.clone();
+
             s.spawn(move || {
                 let mut runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
-                
-                for mut event in rx {
-                    let mut event_value = match event.data {
-                        EventData::Raw { ref payload, ref range } => {
-                            let slice = &payload.as_slice()[range.clone()];
-                            let mut obj = BTreeMap::new();
-                            obj.insert("line".into(), Value::Bytes(Bytes::copy_from_slice(slice)));
-                            obj.insert("path".into(), Value::Bytes(Bytes::from(event.meta.path.to_string_lossy().into_owned())));
-                            obj.insert("size".into(), Value::Integer(event.meta.size as i64));
-                            obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
-                            Value::Object(obj)
-                        },
-                        EventData::Structured(val) => val,
-                    };
 
-                    let mut metadata = Value::Object(BTreeMap::new());
-                    let mut secrets = Secrets::new();
-                    
-                    let mut target = TargetValueRef {
-                        value: &mut event_value,
-                        metadata: &mut metadata,
-                        secrets: &mut secrets,
+                loop {
+                    let t_recv = Instant::now();
+                    let mut event = match rx.recv() {
+                        Ok(e) => e,
+                        Err(_) => break,
                     };
+                    stats.add_recv_wait(t_recv.elapsed());
+                    stats.inc_in();
 
-                    runtime.clear();
-                    let success = match runtime.resolve(&mut target, &program, &tz) {
-                        Ok(res) => {
-                            if res == Value::Null {
-                                false
-                            } else {
-                                event_value = res;
-                                true
+                    let (success, event_value) = stats.time_work(|| {
+                        let mut event_value = build_event_value(&event);
+
+                        let mut metadata = Value::Object(BTreeMap::new());
+                        let mut secrets = Secrets::new();
+
+                        let mut target = TargetValueRef {
+                            value: &mut event_value,
+                            metadata: &mut metadata,
+                            secrets: &mut secrets,
+                        };
+
+                        runtime.clear();
+                        match runtime.resolve(&mut target, &program, &tz) {
+                            Ok(res) => {
+                                if res == Value::Null {
+                                    (false, event_value)
+                                } else {
+                                    (true, res)
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("VRL Map Error on file {:?}: {}", event.meta.path, e);
+                                (false, event_value)
                             }
                         }
-                        Err(e) => {
-                            eprintln!("VRL Map Error on file {:?}: {}", event.meta.path, e);
-                            false
-                        }
-                    };
+                    });
 
                     if success {
                         event.data = EventData::Structured(event_value);
-                        let _ = tx.send(event);
+                        let t_send = Instant::now();
+                        if tx.send(event).is_err() { break; }
+                        stats.add_send_wait(t_send.elapsed());
+                        stats.inc_out();
                     }
                 }
             });
@@ -70,61 +74,76 @@ pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>) 
 }
 
 /// The filter stage evaluates a VRL expression and drops the event if it evaluates to false.
-pub fn filter_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>) {
+pub fn filter_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, stats: Arc<StageStats>) {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
         for _ in 0..threads {
             let rx = rx.clone();
             let tx = tx.clone();
             let program = program.clone();
-            
+            let stats = stats.clone();
+
             s.spawn(move || {
                 let mut runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
-                
-                for event in rx {
-                    let mut event_value = match &event.data {
-                        EventData::Raw { payload, range } => {
-                            let slice = &payload.as_slice()[range.clone()];
-                            let mut obj = BTreeMap::new();
-                            obj.insert("line".into(), Value::Bytes(Bytes::copy_from_slice(slice)));
-                            obj.insert("path".into(), Value::Bytes(Bytes::from(event.meta.path.to_string_lossy().into_owned())));
-                            obj.insert("size".into(), Value::Integer(event.meta.size as i64));
-                            obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
-                            Value::Object(obj)
-                        },
-                        EventData::Structured(val) => val.clone(),
-                    };
 
-                    let mut metadata = Value::Object(BTreeMap::new());
-                    let mut secrets = Secrets::new();
-                    
-                    let mut target = TargetValueRef {
-                        value: &mut event_value,
-                        metadata: &mut metadata,
-                        secrets: &mut secrets,
+                loop {
+                    let t_recv = Instant::now();
+                    let event = match rx.recv() {
+                        Ok(e) => e,
+                        Err(_) => break,
                     };
+                    stats.add_recv_wait(t_recv.elapsed());
+                    stats.inc_in();
 
-                    runtime.clear();
-                    let success = match runtime.resolve(&mut target, &program, &tz) {
-                        Ok(res) => {
-                            if let Value::Boolean(true) = res {
-                                true
-                            } else {
+                    let keep = stats.time_work(|| {
+                        let mut event_value = build_event_value(&event);
+
+                        let mut metadata = Value::Object(BTreeMap::new());
+                        let mut secrets = Secrets::new();
+
+                        let mut target = TargetValueRef {
+                            value: &mut event_value,
+                            metadata: &mut metadata,
+                            secrets: &mut secrets,
+                        };
+
+                        runtime.clear();
+                        match runtime.resolve(&mut target, &program, &tz) {
+                            Ok(Value::Boolean(true)) => true,
+                            Ok(_) => false,
+                            Err(e) => {
+                                eprintln!("VRL Filter Error on file {:?}: {}", event.meta.path, e);
                                 false
                             }
                         }
-                        Err(e) => {
-                            eprintln!("VRL Filter Error on file {:?}: {}", event.meta.path, e);
-                            false
-                        }
-                    };
+                    });
 
-                    if success {
-                        let _ = tx.send(event);
+                    if keep {
+                        let t_send = Instant::now();
+                        if tx.send(event).is_err() { break; }
+                        stats.add_send_wait(t_send.elapsed());
+                        stats.inc_out();
                     }
                 }
             });
         }
     });
+}
+
+/// Construct the Value that VRL sees as the event payload — either the parsed
+/// line wrapped in its metadata fields, or a previously structured value.
+fn build_event_value(event: &Event) -> Value {
+    match &event.data {
+        EventData::Raw { payload, range } => {
+            let slice = &payload.as_slice()[range.clone()];
+            let mut obj = BTreeMap::new();
+            obj.insert("line".into(), Value::Bytes(Bytes::copy_from_slice(slice)));
+            obj.insert("path".into(), Value::Bytes(Bytes::from(event.meta.path.to_string_lossy().into_owned())));
+            obj.insert("size".into(), Value::Integer(event.meta.size as i64));
+            obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
+            Value::Object(obj)
+        }
+        EventData::Structured(val) => val.clone(),
+    }
 }

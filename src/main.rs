@@ -3,6 +3,7 @@ mod compiler;
 mod event;
 mod parser;
 mod stages;
+mod stats;
 
 use clap::Parser;
 use std::time::Instant;
