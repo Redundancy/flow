@@ -27,6 +27,19 @@
   to any downstream VRL `filter`/`map`/`fold`. Per-event cost should drop
   from ~2.7 µs (current VRL `contains` filter) to tens of ns.
 
+- **Chunked events on channels.** Currently each line is its own `Event`
+  crossing a `crossbeam-channel` hop per stage, so a 1 M-line text/medium
+  run does ~3 M channel send/recv pairs end-to-end. Each hop is cheap in
+  isolation but the aggregate is measurable, and it also prevents
+  amortizing VRL runtime setup across many rows.
+  Proposal: a stage boundary transports `Arc<EventChunk>` (capacity in the
+  256–4096 range, tunable), and stages iterate within the chunk before
+  crossing the channel. Expected wins: fewer atomic ops on the channel,
+  better L1/L2 residency for the inner loop, and a natural substrate for
+  running VRL against a vector of targets in the future. Pairs well with
+  the SIMD search stage — a chunk of raw lines is exactly what
+  `memmem::Finder` wants to scan in a tight loop.
+
 ## Other
 
 - `Stage::Discover` currently `todo!()`s — planned Phase 4.
