@@ -5,7 +5,16 @@ pub enum Stage {
     ReadFile,
     Map(String),
     Filter(String),
-    Fold { by: Vec<String>, code: String },
+    Fold {
+        by: Vec<String>,
+        /// Initial state program — run once per new group key to seed the
+        /// accumulator (mutates `.`). Freed from `?? 0` boilerplate and lets
+        /// the reduce block see a concretely typed state on first event.
+        init: String,
+        /// Per-event accumulator program. `.` is the mutable state for the
+        /// group, `%` is the incoming event.
+        reduce: String,
+    },
     Discover(String),
     /// SIMD-accelerated literal-substring filter. Bypasses VRL entirely:
     /// matches directly against the raw payload bytes using

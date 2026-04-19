@@ -1,4 +1,6 @@
 glob("@PATH@")
 | read_lines
 | search "ERROR"
-| fold by { .count = (to_int(.count) ?? 0) + 1 }
+| fold by
+    init { .count = 0 }
+    reduce { .count = .count + 1 }

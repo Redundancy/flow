@@ -2,43 +2,23 @@
 
 ## Language / semantics
 
-- **Fold: `init` + `reduce` instead of `??` initial-state pattern.**
-  Replace `fold by [...] { .count = (to_int(.count) ?? 0) + 1 }` with explicit
-  initial state and a reducer that sees a typed state value. Goals: (1) no more
-  `?? 0` boilerplate for every accumulator field, (2) VRL compiler knows the
-  state kind at `reduce` time so type errors surface early, (3) reducer code
-  can be a closure over `(state, event)` with clear semantics rather than
-  mutating a shared target.
-  Shape under consideration:
-  ```
-  fold by .level
-    init { .count = 0, .total_latency = 0 }
-    reduce {
-      .count = .count + 1
-      .total_latency = .total_latency + int!(%latency_ms)
-    }
-  ```
+- ~~**Fold: `init` + `reduce` instead of `??` initial-state pattern.**~~ Done.
+  `fold by <fields> init { ... } reduce { ... }` is the new syntax. Init
+  is evaluated once at pipeline compile time to (a) seed every group
+  without re-running VRL at runtime and (b) provide a concrete `Kind`
+  to the reduce block, so `.count + 1` type-checks without any `?? 0`
+  noise.
 
 ## Performance
 
-- **SIMD-accelerated `search "literal"` stage.** Add a DSL stage that runs
-  `memchr::memmem::Finder` directly on raw event bytes and drops non-matching
-  events without touching VRL. Only lines that hit the literal search go on
-  to any downstream VRL `filter`/`map`/`fold`. Per-event cost should drop
-  from ~2.7 µs (current VRL `contains` filter) to tens of ns.
+- ~~**SIMD-accelerated `search "literal"` stage.**~~ Done (memchr::memmem).
 
-- **Chunked events on channels.** Currently each line is its own `Event`
-  crossing a `crossbeam-channel` hop per stage, so a 1 M-line text/medium
-  run does ~3 M channel send/recv pairs end-to-end. Each hop is cheap in
-  isolation but the aggregate is measurable, and it also prevents
-  amortizing VRL runtime setup across many rows.
-  Proposal: a stage boundary transports `Arc<EventChunk>` (capacity in the
-  256–4096 range, tunable), and stages iterate within the chunk before
-  crossing the channel. Expected wins: fewer atomic ops on the channel,
-  better L1/L2 residency for the inner loop, and a natural substrate for
-  running VRL against a vector of targets in the future. Pairs well with
-  the SIMD search stage — a chunk of raw lines is exactly what
-  `memmem::Finder` wants to scan in a tight loop.
+- ~~**Chunked events on channels.**~~ Done (CHUNK_SIZE = 1024).
+
+- ~~**Per-chunk shard batching in fold.**~~ Done. Events are bucketed by
+  target shard before locking; each shard's mutex is taken exactly once
+  per chunk. `fold by []` (single shard) drops from
+  O(events-per-chunk) lock acquisitions to O(1).
 
 - **Stage fusion for adjacent pure-CPU stages.** A run of contiguous
   `filter` / `map` / `search` stages has no reason to cross a channel
@@ -51,9 +31,15 @@
   fused body stays in registers / L1 for the whole event, and (3) VRL
   runtime state (`Runtime`, `TimeZone`, the `Value::Object` scratch) can
   be set up once per chunk and reused across the fused sub-pipeline.
-  Composes cleanly with the chunked-events change above: a chunk arrives
-  at a fused super-stage, the whole sub-pipeline runs over it in a tight
-  loop, and the surviving chunk emerges on the output channel.
+  Composes cleanly with chunked transport: a chunk arrives at a fused
+  super-stage, the whole sub-pipeline runs over it in a tight loop, and
+  the surviving chunk emerges on the output channel.
+
+- **`count` fold primitive / no-VRL fast path.** The most common
+  accumulator (`.count = .count + 1` with an integer init) could
+  bypass VRL entirely — the fold stage recognises the shape at compile
+  time and runs a pure Rust `u64 += 1` per event under the shard lock.
+  Useful both as a perf win and as a stepping stone for fused accumulators.
 
 ## Other
 

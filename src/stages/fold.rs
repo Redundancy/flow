@@ -11,16 +11,27 @@ use std::collections::BTreeMap;
 use crate::event::{Chunk, Event, EventData};
 use crate::stats::StageStats;
 
-/// The fold stage computes a grouping key from each event (`by_programs`) and
-/// accumulates state into a sharded hashmap (`code_program`).
+const SHARDS: usize = 32;
+
+/// The fold stage computes a grouping key from each event (`by_programs`),
+/// creates an initial state on first sighting of that key (`init_program`),
+/// and folds each subsequent event into the state (`reduce_program`).
+///
+/// Concurrency is split two ways:
+///   * Multiple worker threads race to consume chunks from the channel.
+///   * A sharded map (SHARDS mutexes) lets different keys update state
+///     without contending. To amortise lock acquisition we bucket each
+///     incoming chunk by shard index up front, then take each shard's
+///     lock exactly once per chunk — cutting single-shard contention
+///     (e.g. `fold by []`) from O(events-per-chunk) to O(1).
 pub fn fold_stage(
     rx: Receiver<Chunk>,
     tx: Sender<Chunk>,
     by_programs: Vec<Arc<Program>>,
-    code_program: Arc<Program>,
+    initial_state: Arc<Value>,
+    reduce_program: Arc<Program>,
     stats: Arc<StageStats>,
 ) {
-    const SHARDS: usize = 32;
     let shards: Arc<Vec<Mutex<HashMap<Vec<Value>, Value>>>> = Arc::new(
         (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
     );
@@ -30,19 +41,25 @@ pub fn fold_stage(
         for _ in 0..threads {
             let rx = rx.clone();
             let by_programs = by_programs.clone();
-            let code_program = code_program.clone();
+            let initial_state = initial_state.clone();
+            let reduce_program = reduce_program.clone();
             let shards = shards.clone();
             let stats = stats.clone();
 
             s.spawn(move || {
                 let mut by_runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
-                let mut code_runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
+                let mut reduce_runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
-                // Scratch reused across events (and chunks) instead of
-                // allocated per-event.
+                // Per-worker scratch, reused across every event.
                 let mut by_meta = Value::Object(BTreeMap::new());
                 let mut by_secrets = Secrets::new();
-                let mut code_secrets = Secrets::new();
+                let mut reduce_secrets = Secrets::new();
+
+                // Per-chunk per-shard pending-update buckets. `usize` is the
+                // index into the event-values vector so the closure in
+                // `time_work` can find the precomputed event payload.
+                let mut buckets: Vec<Vec<(Vec<Value>, usize)>> =
+                    (0..SHARDS).map(|_| Vec::new()).collect();
 
                 loop {
                     let t_recv = Instant::now();
@@ -54,10 +71,12 @@ pub fn fold_stage(
                     stats.add_in(chunk.len() as u64);
 
                     stats.time_work(|| {
-                        for event in chunk {
-                            let mut event_value = build_event_value(&event);
+                        // 1. Build per-event VRL values and bucket by shard.
+                        //    No locks held during this pass.
+                        let mut event_values: Vec<Value> = Vec::with_capacity(chunk.len());
+                        for event in &chunk {
+                            let mut event_value = build_event_value(event);
 
-                            // 1. Evaluate the `by` grouping key
                             let mut by_key = Vec::with_capacity(by_programs.len());
                             for by_prog in &by_programs {
                                 by_runtime.clear();
@@ -72,29 +91,41 @@ pub fn fold_stage(
                                 }
                             }
 
-                            // 2. Hash the key to find the shard
                             let mut hasher = DefaultHasher::new();
                             by_key.hash(&mut hasher);
                             let shard_idx = (hasher.finish() as usize) % SHARDS;
 
-                            // 3. Lock the specific shard and update state
+                            let idx = event_values.len();
+                            event_values.push(event_value);
+                            buckets[shard_idx].push((by_key, idx));
+                        }
+
+                        // 2. For each populated shard, lock once and apply
+                        //    every pending update.
+                        for (shard_idx, entries) in buckets.iter_mut().enumerate() {
+                            if entries.is_empty() {
+                                continue;
+                            }
+
                             let mut shard = shards[shard_idx].lock().unwrap();
-                            let state_val = shard
-                                .entry(by_key)
-                                .or_insert_with(|| Value::Object(BTreeMap::new()));
+                            for (by_key, event_idx) in entries.drain(..) {
+                                // New groups seed from the pre-computed
+                                // initial state; cloning the Value is the
+                                // same cost as running init once, but done
+                                // without touching VRL at runtime.
+                                let state_val = shard
+                                    .entry(by_key)
+                                    .or_insert_with(|| (*initial_state).clone());
 
-                            // For the aggregation code:
-                            // `target` (.) is the state to be mutated.
-                            // `metadata` (%) is the incoming event payload providing the data.
-                            let mut target = TargetValueRef {
-                                value: state_val,
-                                metadata: &mut event_value,
-                                secrets: &mut code_secrets,
-                            };
-
-                            code_runtime.clear();
-                            if let Err(e) = code_runtime.resolve(&mut target, &code_program, &tz) {
-                                eprintln!("VRL Fold Error on file {:?}: {}", event.meta.path, e);
+                                let mut target = TargetValueRef {
+                                    value: state_val,
+                                    metadata: &mut event_values[event_idx],
+                                    secrets: &mut reduce_secrets,
+                                };
+                                reduce_runtime.clear();
+                                if let Err(e) = reduce_runtime.resolve(&mut target, &reduce_program, &tz) {
+                                    eprintln!("VRL Fold Reduce Error: {}", e);
+                                }
                             }
                         }
                     });
@@ -103,8 +134,8 @@ pub fn fold_stage(
         }
     });
 
-    // 4. After the input stream is fully consumed, emit all accumulated states
-    //    as a single terminal chunk downstream.
+    // After the input stream is fully consumed, emit all accumulated
+    // states as a single terminal chunk downstream.
     let shards_owned = Arc::try_unwrap(shards).expect("Shards still referenced");
     let mut out: Chunk = Vec::new();
     for shard in shards_owned {

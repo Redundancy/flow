@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use vrl::compiler::Program;
 use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
-use vrl::value::Kind;
+use vrl::value::{Kind, Value};
 use crate::ast::{Pipeline, Stage};
 use crate::event::{Chunk, EventData, FileMetadata, CHANNEL_DEPTH};
 use crate::stages;
@@ -41,36 +41,90 @@ pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
     }
 }
 
-pub fn compile_vrl_for_fold_code(src: &str) -> anyhow::Result<Program> {
+/// Compile the `init` block of a fold. It runs once per new group key to
+/// seed the accumulator and sees no incoming event, so metadata is an
+/// empty object and the target starts as an empty object that the init
+/// program populates.
+pub fn compile_vrl_for_fold_init(src: &str) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
-    
+
     let target_kind = Kind::any_object();
-    
-    let mut fields = BTreeMap::new();
-    fields.insert("line".into(), Kind::bytes());
-    fields.insert("path".into(), Kind::bytes());
-    fields.insert("size".into(), Kind::integer());
-    fields.insert("line_number".into(), Kind::integer());
-    
-    let metadata_kind = Kind::object(fields);
-    
+    let metadata_kind = Kind::object(BTreeMap::new());
+
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
     let config = CompileConfig::default();
-    
-    let result = vrl::compiler::compile_with_external(src, &builtins, &external, config);
-    match result {
+
+    match vrl::compiler::compile_with_external(src, &builtins, &external, config) {
         Ok(res) => {
             if !res.warnings.is_empty() {
                 let formatter = vrl::diagnostic::Formatter::new(src, res.warnings).colored();
-                eprintln!("VRL Warnings:\n{}", formatter);
+                eprintln!("VRL Warnings (fold init):\n{}", formatter);
             }
             Ok(res.program)
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Fold Code Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Fold Init Compilation Error:\n{}", formatter);
         }
     }
+}
+
+/// Compile the `reduce` block of a fold. The target kind is supplied by
+/// the caller — it is whatever the compiled `init` block actually produces
+/// when evaluated, so `.count + 1` type-checks without requiring the user
+/// to write `?? 0` or `int!` noise.
+pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Result<Program> {
+    let builtins = vrl::stdlib::all();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("line".into(), Kind::bytes());
+    fields.insert("path".into(), Kind::bytes());
+    fields.insert("size".into(), Kind::integer());
+    fields.insert("line_number".into(), Kind::integer());
+
+    let metadata_kind = Kind::object(fields);
+
+    let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
+    let config = CompileConfig::default();
+
+    match vrl::compiler::compile_with_external(src, &builtins, &external, config) {
+        Ok(res) => {
+            if !res.warnings.is_empty() {
+                let formatter = vrl::diagnostic::Formatter::new(src, res.warnings).colored();
+                eprintln!("VRL Warnings (fold reduce):\n{}", formatter);
+            }
+            Ok(res.program)
+        }
+        Err(errs) => {
+            let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
+            anyhow::bail!("VRL Fold Reduce Compilation Error:\n{}", formatter);
+        }
+    }
+}
+
+/// Evaluate a compiled `init` program once against an empty target to
+/// produce the concrete initial state, then derive its `Kind`. This runs
+/// at pipeline compile time (not per-group) so we catch init errors early
+/// and can give `reduce` a sharply typed target.
+pub fn eval_init_kind(init_program: &Program) -> anyhow::Result<(Value, Kind)> {
+    use vrl::value::Secrets;
+    let mut runtime = vrl::compiler::runtime::Runtime::new(
+        vrl::compiler::state::RuntimeState::default(),
+    );
+    let tz = vrl::compiler::TimeZone::default();
+    let mut state = Value::Object(BTreeMap::new());
+    let mut meta = Value::Object(BTreeMap::new());
+    let mut secrets = Secrets::new();
+    let mut target = vrl::compiler::TargetValueRef {
+        value: &mut state,
+        metadata: &mut meta,
+        secrets: &mut secrets,
+    };
+    runtime
+        .resolve(&mut target, init_program, &tz)
+        .map_err(|e| anyhow::anyhow!("fold init evaluation failed: {}", e))?;
+    let kind = state.kind().clone();
+    Ok((state, kind))
 }
 
 pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
@@ -151,21 +205,28 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         eprintln!("Error: filter stage must follow a reading stage.");
                     }
                 }
-                Stage::Fold { by, code } => {
+                Stage::Fold { by, init, reduce } => {
                     let mut by_programs = Vec::new();
                     for expr in by {
                         let prog = compile_vrl(&expr)?;
                         by_programs.push(Arc::new(prog));
                     }
 
-                    let code_program = compile_vrl_for_fold_code(&code)?;
+                    let init_program = compile_vrl_for_fold_init(&init)?;
+                    // Pre-evaluate init once to get the concrete initial
+                    // state Value + its Kind. We then clone the state for
+                    // each new group key at runtime, skipping repeated VRL
+                    // execution of a deterministic seed.
+                    let (initial_state, init_kind) = eval_init_kind(&init_program)?;
+                    let reduce_program = Arc::new(compile_vrl_for_fold_reduce(&reduce, init_kind)?);
+                    let initial_state = Arc::new(initial_state);
 
                     let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("fold", timing_enabled);
                         all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::fold::fold_stage(in_rx, tx, by_programs, Arc::new(code_program), st);
+                            stages::fold::fold_stage(in_rx, tx, by_programs, initial_state, reduce_program, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {

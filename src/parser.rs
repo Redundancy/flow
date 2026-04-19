@@ -57,8 +57,11 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .padded()
         .ignore_then(text::keyword("by").padded())
         .ignore_then(fold_by)
+        .then_ignore(text::keyword("init").padded())
         .then(top_block.clone())
-        .map(|(by, code)| Stage::Fold { by, code });
+        .then_ignore(text::keyword("reduce").padded())
+        .then(top_block.clone())
+        .map(|((by, init), reduce)| Stage::Fold { by, init, reduce });
 
     let discover_stage = text::keyword("discover")
         .padded()
