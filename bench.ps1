@@ -1,7 +1,7 @@
 $start = Get-Date
 $count = 0
 
-Get-ChildItem -Path bench_data -Filter *.log -Recurse | ForEach-Object {
+Get-ChildItem -Path bench_data/text/medium -Filter *.log -Recurse | ForEach-Object {
     $count += (Select-String -Path $_.FullName -Pattern "ERROR" -SimpleMatch).Count
 }
 

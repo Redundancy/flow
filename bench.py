@@ -4,7 +4,7 @@ import time
 start = time.time()
 count = 0
 
-for path in glob.glob("bench_data/**/*.log", recursive=True):
+for path in glob.glob("bench_data/text/medium/**/*.log", recursive=True):
     with open(path, "rb") as f:
         for line in f:
             if b"ERROR" in line:
