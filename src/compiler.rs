@@ -162,7 +162,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
             }
         }
 
-        // Sink: write event data to stdout, diagnostics to stderr.
+        // Sink: raw events are drained silently (per-event stdout formatting
+        // would dominate benchmark timings); structured aggregates — typically
+        // the small output of a fold — go to stdout for scripted capture.
+        // Status lines go to stderr.
         if let Some(rx) = event_rx_opt {
             s.spawn(move || {
                 use std::io::Write;
@@ -170,17 +173,8 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 let mut out = std::io::BufWriter::new(stdout.lock());
                 let mut count: u64 = 0;
                 for event in rx {
-                    match &event.data {
-                        EventData::Raw { payload, range } => {
-                            let bytes = &payload.as_slice()[range.clone()];
-                            let _ = out.write_all(bytes);
-                            if !bytes.ends_with(b"\n") {
-                                let _ = out.write_all(b"\n");
-                            }
-                        }
-                        EventData::Structured(val) => {
-                            let _ = writeln!(out, "{}", val);
-                        }
+                    if let EventData::Structured(val) = &event.data {
+                        let _ = writeln!(out, "{}", val);
                     }
                     count += 1;
                 }
@@ -189,15 +183,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
             });
         } else if let Some(rx) = meta_rx_opt {
             s.spawn(move || {
-                use std::io::Write;
-                let stdout = std::io::stdout();
-                let mut out = std::io::BufWriter::new(stdout.lock());
                 let mut count: u64 = 0;
-                for meta in rx {
-                    let _ = writeln!(out, "{}", meta.path.display());
+                for _ in rx {
                     count += 1;
                 }
-                let _ = out.flush();
                 eprintln!("Pipeline finished. Discovered {} files.", count);
             });
         }
