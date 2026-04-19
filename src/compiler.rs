@@ -6,7 +6,7 @@ use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
 use vrl::value::Kind;
 use crate::ast::{Pipeline, Stage};
-use crate::event::{Event, EventData, FileMetadata};
+use crate::event::{Chunk, EventData, FileMetadata, CHANNEL_DEPTH};
 use crate::stages;
 use crate::stats::{self, StageStats};
 
@@ -85,7 +85,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         // We initialize channels lazily depending on the stages.
         let (meta_tx, meta_rx) = bounded::<Arc<FileMetadata>>(1000);
         let mut meta_rx_opt: Option<Receiver<Arc<FileMetadata>>> = Some(meta_rx);
-        let mut event_rx_opt: Option<Receiver<Event>> = None;
+        let mut event_rx_opt: Option<Receiver<Chunk>> = None;
 
         for stage in pipeline.stages {
             match stage {
@@ -98,7 +98,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     });
                 }
                 Stage::ReadLines => {
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(meta_in) = meta_rx_opt.take() {
                         let st = StageStats::new("read_lines", timing_enabled);
                         all_stats.push(st.clone());
@@ -111,7 +111,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     }
                 }
                 Stage::ReadFile => {
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(meta_in) = meta_rx_opt.take() {
                         let st = StageStats::new("read_file", timing_enabled);
                         all_stats.push(st.clone());
@@ -125,7 +125,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 }
                 Stage::Map(vrl_src) => {
                     let program = compile_vrl(&vrl_src)?;
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("map", timing_enabled);
                         all_stats.push(st.clone());
@@ -139,7 +139,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 }
                 Stage::Filter(vrl_src) => {
                     let program = compile_vrl(&vrl_src)?;
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("filter", timing_enabled);
                         all_stats.push(st.clone());
@@ -160,7 +160,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
 
                     let code_program = compile_vrl_for_fold_code(&code)?;
 
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("fold", timing_enabled);
                         all_stats.push(st.clone());
@@ -173,7 +173,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     }
                 }
                 Stage::Search(pattern) => {
-                    let (tx, rx) = bounded::<Event>(1000);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("search", timing_enabled);
                         all_stats.push(st.clone());
@@ -201,11 +201,13 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 let stdout = std::io::stdout();
                 let mut out = std::io::BufWriter::new(stdout.lock());
                 let mut count: u64 = 0;
-                for event in rx {
-                    if let EventData::Structured(val) = &event.data {
-                        let _ = writeln!(out, "{}", val);
+                for chunk in rx {
+                    for event in chunk {
+                        if let EventData::Structured(val) = &event.data {
+                            let _ = writeln!(out, "{}", val);
+                        }
+                        count += 1;
                     }
-                    count += 1;
                 }
                 let _ = out.flush();
                 eprintln!("Pipeline finished. Emitted {} events.", count);

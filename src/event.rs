@@ -48,3 +48,19 @@ impl Event {
         }
     }
 }
+
+/// Events travel between stages in chunks so that the per-event overheads
+/// (channel send/recv, VRL scratch-buffer setup, stats atomics) are
+/// amortised over many events. Stages fill a `Chunk` up to `CHUNK_SIZE`
+/// before handing it off, and drain the whole chunk in a tight loop on
+/// the receive side.
+pub type Chunk = Vec<Event>;
+
+/// Target chunk size. Large enough to amortise per-chunk overheads to
+/// negligible; small enough that a stage cannot hog the pipeline and
+/// memory stays bounded. Tune if benchmarks motivate it.
+pub const CHUNK_SIZE: usize = 1024;
+
+/// Channel depth expressed in chunks. CHANNEL_DEPTH * CHUNK_SIZE is the
+/// upper bound on events buffered on one hop.
+pub const CHANNEL_DEPTH: usize = 32;

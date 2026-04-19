@@ -5,11 +5,11 @@ use crossbeam_channel::{Receiver, Sender};
 use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
-use crate::event::{Event, EventData};
+use crate::event::{Chunk, Event, EventData, CHUNK_SIZE};
 use crate::stats::StageStats;
 
 /// The map stage executes a compiled VRL program against each event, transforming its payload.
-pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, stats: Arc<StageStats>) {
+pub fn map_stage(rx: Receiver<Chunk>, tx: Sender<Chunk>, program: Arc<Program>, stats: Arc<StageStats>) {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -21,50 +21,62 @@ pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, 
             s.spawn(move || {
                 let mut runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
+                // Scratch buffers reused across every event in every chunk.
+                // Before chunking these were constructed per-event.
+                let mut metadata = Value::Object(BTreeMap::new());
+                let mut secrets = Secrets::new();
 
                 loop {
                     let t_recv = Instant::now();
-                    let mut event = match rx.recv() {
-                        Ok(e) => e,
+                    let chunk = match rx.recv() {
+                        Ok(c) => c,
                         Err(_) => break,
                     };
                     stats.add_recv_wait(t_recv.elapsed());
-                    stats.inc_in();
+                    stats.add_in(chunk.len() as u64);
 
-                    let (success, event_value) = stats.time_work(|| {
-                        let mut event_value = build_event_value(&event);
+                    let mut out: Chunk = Vec::with_capacity(CHUNK_SIZE);
+                    stats.time_work(|| {
+                        for mut event in chunk {
+                            let mut event_value = build_event_value(&event);
 
-                        let mut metadata = Value::Object(BTreeMap::new());
-                        let mut secrets = Secrets::new();
+                            let mut target = TargetValueRef {
+                                value: &mut event_value,
+                                metadata: &mut metadata,
+                                secrets: &mut secrets,
+                            };
 
-                        let mut target = TargetValueRef {
-                            value: &mut event_value,
-                            metadata: &mut metadata,
-                            secrets: &mut secrets,
-                        };
-
-                        runtime.clear();
-                        match runtime.resolve(&mut target, &program, &tz) {
-                            Ok(res) => {
-                                if res == Value::Null {
-                                    (false, event_value)
-                                } else {
-                                    (true, res)
+                            runtime.clear();
+                            let success = match runtime.resolve(&mut target, &program, &tz) {
+                                Ok(res) => {
+                                    if res == Value::Null {
+                                        false
+                                    } else {
+                                        event_value = res;
+                                        true
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                eprintln!("VRL Map Error on file {:?}: {}", event.meta.path, e);
-                                (false, event_value)
+                                Err(e) => {
+                                    eprintln!("VRL Map Error on file {:?}: {}", event.meta.path, e);
+                                    false
+                                }
+                            };
+
+                            if success {
+                                event.data = EventData::Structured(event_value);
+                                out.push(event);
                             }
                         }
                     });
 
-                    if success {
-                        event.data = EventData::Structured(event_value);
+                    if !out.is_empty() {
+                        let emitted = out.len() as u64;
                         let t_send = Instant::now();
-                        if tx.send(event).is_err() { break; }
+                        if tx.send(out).is_err() {
+                            break;
+                        }
                         stats.add_send_wait(t_send.elapsed());
-                        stats.inc_out();
+                        stats.add_out(emitted);
                     }
                 }
             });
@@ -73,7 +85,7 @@ pub fn map_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, 
 }
 
 /// The filter stage evaluates a VRL expression and drops the event if it evaluates to false.
-pub fn filter_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program>, stats: Arc<StageStats>) {
+pub fn filter_stage(rx: Receiver<Chunk>, tx: Sender<Chunk>, program: Arc<Program>, stats: Arc<StageStats>) {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -85,44 +97,53 @@ pub fn filter_stage(rx: Receiver<Event>, tx: Sender<Event>, program: Arc<Program
             s.spawn(move || {
                 let mut runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
+                let mut metadata = Value::Object(BTreeMap::new());
+                let mut secrets = Secrets::new();
 
                 loop {
                     let t_recv = Instant::now();
-                    let event = match rx.recv() {
-                        Ok(e) => e,
+                    let chunk = match rx.recv() {
+                        Ok(c) => c,
                         Err(_) => break,
                     };
                     stats.add_recv_wait(t_recv.elapsed());
-                    stats.inc_in();
+                    stats.add_in(chunk.len() as u64);
 
-                    let keep = stats.time_work(|| {
-                        let mut event_value = build_event_value(&event);
+                    let mut out: Chunk = Vec::with_capacity(CHUNK_SIZE);
+                    stats.time_work(|| {
+                        for event in chunk {
+                            let mut event_value = build_event_value(&event);
 
-                        let mut metadata = Value::Object(BTreeMap::new());
-                        let mut secrets = Secrets::new();
+                            let mut target = TargetValueRef {
+                                value: &mut event_value,
+                                metadata: &mut metadata,
+                                secrets: &mut secrets,
+                            };
 
-                        let mut target = TargetValueRef {
-                            value: &mut event_value,
-                            metadata: &mut metadata,
-                            secrets: &mut secrets,
-                        };
+                            runtime.clear();
+                            let keep = match runtime.resolve(&mut target, &program, &tz) {
+                                Ok(Value::Boolean(true)) => true,
+                                Ok(_) => false,
+                                Err(e) => {
+                                    eprintln!("VRL Filter Error on file {:?}: {}", event.meta.path, e);
+                                    false
+                                }
+                            };
 
-                        runtime.clear();
-                        match runtime.resolve(&mut target, &program, &tz) {
-                            Ok(Value::Boolean(true)) => true,
-                            Ok(_) => false,
-                            Err(e) => {
-                                eprintln!("VRL Filter Error on file {:?}: {}", event.meta.path, e);
-                                false
+                            if keep {
+                                out.push(event);
                             }
                         }
                     });
 
-                    if keep {
+                    if !out.is_empty() {
+                        let emitted = out.len() as u64;
                         let t_send = Instant::now();
-                        if tx.send(event).is_err() { break; }
+                        if tx.send(out).is_err() {
+                            break;
+                        }
                         stats.add_send_wait(t_send.elapsed());
-                        stats.inc_out();
+                        stats.add_out(emitted);
                     }
                 }
             });

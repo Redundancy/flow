@@ -3,15 +3,15 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use memchr::memmem::Finder;
 
-use crate::event::{Event, EventData};
+use crate::event::{Chunk, EventData, CHUNK_SIZE};
 use crate::stats::StageStats;
 
 /// SIMD-accelerated literal substring filter. Runs `memmem::Finder`
-/// directly against the raw `Bytes` payload; non-matching events are
-/// dropped without crossing into VRL.
+/// against the raw `Bytes` payload of each event in a chunk; surviving
+/// events are packed into a new chunk that's shipped downstream.
 pub fn search_stage(
-    rx: Receiver<Event>,
-    tx: Sender<Event>,
+    rx: Receiver<Chunk>,
+    tx: Sender<Chunk>,
     pattern: String,
     stats: Arc<StageStats>,
 ) {
@@ -28,25 +28,35 @@ pub fn search_stage(
             s.spawn(move || {
                 loop {
                     let t_recv = Instant::now();
-                    let event = match rx.recv() {
-                        Ok(e) => e,
+                    let chunk = match rx.recv() {
+                        Ok(c) => c,
                         Err(_) => break,
                     };
                     stats.add_recv_wait(t_recv.elapsed());
-                    stats.inc_in();
+                    let chunk_len = chunk.len() as u64;
+                    stats.add_in(chunk_len);
 
-                    let keep = stats.time_work(|| match &event.data {
-                        EventData::Raw(line) => finder.find(line).is_some(),
-                        EventData::Structured(_) => false,
+                    let mut out: Chunk = Vec::with_capacity(CHUNK_SIZE);
+                    stats.time_work(|| {
+                        for event in chunk {
+                            let keep = match &event.data {
+                                EventData::Raw(line) => finder.find(line).is_some(),
+                                EventData::Structured(_) => false,
+                            };
+                            if keep {
+                                out.push(event);
+                            }
+                        }
                     });
 
-                    if keep {
+                    if !out.is_empty() {
+                        let emitted = out.len() as u64;
                         let t_send = Instant::now();
-                        if tx.send(event).is_err() {
+                        if tx.send(out).is_err() {
                             break;
                         }
                         stats.add_send_wait(t_send.elapsed());
-                        stats.inc_out();
+                        stats.add_out(emitted);
                     }
                 }
             });

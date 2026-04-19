@@ -45,6 +45,18 @@ impl StageStats {
         self.events_out.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn add_in(&self, n: u64) {
+        if !self.enabled { return; }
+        self.events_in.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_out(&self, n: u64) {
+        if !self.enabled { return; }
+        self.events_out.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Run the given closure and, when enabled, accumulate its elapsed time
     /// into `work_ns`. When disabled this folds down to `f()` at the call
     /// site after inlining.
