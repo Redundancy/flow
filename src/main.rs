@@ -36,13 +36,13 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    println!("Parsed Pipeline: {:#?}", pipeline);
+    eprintln!("Parsed Pipeline: {:#?}", pipeline);
 
     // 2. Compile and run the pipeline
     compiler::compile_and_run(pipeline)?;
 
     let elapsed = start_time.elapsed();
-    println!("Execution Complete in {:?}", elapsed);
+    eprintln!("Execution Complete in {:?}", elapsed);
 
     Ok(())
 }

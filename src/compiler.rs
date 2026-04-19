@@ -6,7 +6,7 @@ use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
 use vrl::value::Kind;
 use crate::ast::{Pipeline, Stage};
-use crate::event::{Event, FileMetadata};
+use crate::event::{Event, EventData, FileMetadata};
 use crate::stages;
 
 pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
@@ -162,23 +162,43 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
             }
         }
 
-        // Sink: Drive the pipeline
+        // Sink: write event data to stdout, diagnostics to stderr.
         if let Some(rx) = event_rx_opt {
             s.spawn(move || {
-                let mut count = 0;
-                for _event in rx {
+                use std::io::Write;
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                let mut count: u64 = 0;
+                for event in rx {
+                    match &event.data {
+                        EventData::Raw { payload, range } => {
+                            let bytes = &payload.as_slice()[range.clone()];
+                            let _ = out.write_all(bytes);
+                            if !bytes.ends_with(b"\n") {
+                                let _ = out.write_all(b"\n");
+                            }
+                        }
+                        EventData::Structured(val) => {
+                            let _ = writeln!(out, "{}", val);
+                        }
+                    }
                     count += 1;
                 }
-                println!("Pipeline finished. Emitted {} events.", count);
+                let _ = out.flush();
+                eprintln!("Pipeline finished. Emitted {} events.", count);
             });
         } else if let Some(rx) = meta_rx_opt {
-            // In case there were no reading stages
             s.spawn(move || {
-                let mut count = 0;
-                for _ in rx {
+                use std::io::Write;
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                let mut count: u64 = 0;
+                for meta in rx {
+                    let _ = writeln!(out, "{}", meta.path.display());
                     count += 1;
                 }
-                println!("Pipeline finished. Discovered {} files.", count);
+                let _ = out.flush();
+                eprintln!("Pipeline finished. Discovered {} files.", count);
             });
         }
 
