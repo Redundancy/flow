@@ -252,10 +252,12 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
             }
         }
 
-        // Sink: raw events are drained silently (per-event stdout formatting
-        // would dominate benchmark timings); structured aggregates — typically
-        // the small output of a fold — go to stdout for scripted capture.
-        // Status lines go to stderr.
+        // Sink. Structured events (fold aggregates, parsed JSON, etc.) are
+        // rendered via VRL's Display on stdout. Raw events — events that
+        // would otherwise be silently discarded because the pipeline had no
+        // trailing fold — are emitted in grep-style
+        // `path:line_number:content`, so `search "X"` and friends produce
+        // visible output by default. Status lines stay on stderr.
         if let Some(rx) = event_rx_opt {
             s.spawn(move || {
                 use std::io::Write;
@@ -264,8 +266,20 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 let mut count: u64 = 0;
                 for chunk in rx {
                     for event in chunk {
-                        if let EventData::Structured(val) = &event.data {
-                            let _ = writeln!(out, "{}", val);
+                        match &event.data {
+                            EventData::Raw(line) => {
+                                let _ = out.write_all(&event.meta.path_bytes);
+                                let _ = out.write_all(b":");
+                                let _ = write!(out, "{}", event.line_number);
+                                let _ = out.write_all(b":");
+                                let _ = out.write_all(line);
+                                if !line.ends_with(b"\n") {
+                                    let _ = out.write_all(b"\n");
+                                }
+                            }
+                            EventData::Structured(val) => {
+                                let _ = writeln!(out, "{}", val);
+                            }
                         }
                         count += 1;
                     }

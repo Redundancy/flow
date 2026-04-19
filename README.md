@@ -23,6 +23,27 @@ It is also just faster. On a 168 MB text corpus, `flow` counts matching lines in
 
 ## Examples
 
+### Print matching lines, grep-style
+
+A pipeline with no trailing `fold` emits each surviving event as
+`path:line_number:content` on stdout — the shape you'd expect from
+`grep -Hn`:
+
+```
+glob("logs")
+| read_lines
+| search "ERROR"
+```
+
+Output:
+
+```
+logs/app-000.log:412:1601479096 [ERROR] api - processed request 0 in 1007ms
+logs/app-000.log:987:1601479104 [ERROR] db  - processed request 13 in 882ms
+...
+```
+
+
 ### Narrow with a fast literal scan, then parse only the survivors
 
 Most log lines aren't interesting. `search` is a SIMD byte scan (`memchr::memmem`, AVX2 on x86-64) that drops non-matches before any VRL machinery runs. You can chain it before a `parse_json!` to skip the expensive parse for every line that can't match — a shape grep or Select-String can't produce:

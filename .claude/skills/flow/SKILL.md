@@ -49,6 +49,11 @@ One pipeline, stages joined by `|`:
 | `map { VRL }` | Replace the event body with VRL's result |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 
+Pipelines that do **not** end in `fold` emit their surviving events in
+grep-style `path:line_number:content` on stdout by default. So
+`glob("logs") | read_lines | search "ERROR"` already produces visible
+output — no extra stage required.
+
 Inside VRL blocks the bindings are:
 
 - `.` — the current event (or, inside `reduce`, the group's mutable state)
@@ -59,6 +64,17 @@ Inside VRL blocks the bindings are:
 `init` is evaluated **once at compile time** to (a) seed every new group without re-running VRL and (b) give `reduce` a concrete Kind — so `.count + 1` type-checks and no `?? 0` fallbacks are needed. Always seed every field you plan to accumulate.
 
 ## Patterns
+
+### Print matching lines (grep-style)
+
+```
+glob("logs")
+| read_lines
+| search "ERROR"
+```
+
+Output is one `path:line_number:content` line per match, printed by the
+default sink because there is no trailing `fold`.
 
 ### Count occurrences of a literal pattern across text logs
 
@@ -126,7 +142,7 @@ fold by .component
 
 - DSL string literals do **not** support escape sequences; they cannot contain `"`. Choose search patterns that don't need quotes inside.
 - `fold by` only accepts simple `.ident` paths. For nested paths, add a `map` that surfaces the field first.
-- Only `fold` emits output by default. `filter` and `map` survivors are drained silently. End every pipeline with a `fold` (even an empty-by counter) when you want visible output.
+- Pipelines without a trailing `fold` auto-print their events as `path:line_number:content`. If you want a count instead of the lines themselves, add a `fold by init { .count = 0 } reduce { .count = .count + 1 }`.
 - `init` types the `reduce` target. If you forget to seed a field in `init` but reference it in `reduce`, compilation fails — seed everything you will touch.
 - `%` in `reduce` is whatever the upstream event was: raw bytes (with `line`/`path`/`size`/`line_number` fields) if no prior `map`, or the parsed value if there is one.
 - The `search` stage only matches raw bytes. Putting `search` **after** a `map { . = parse_json!(...) }` will drop everything because the events are no longer raw.

@@ -41,6 +41,24 @@
   time and runs a pure Rust `u64 += 1` per event under the shard lock.
   Useful both as a perf win and as a stepping stone for fused accumulators.
 
+## Features
+
+- **Sort / top-K stage.** Currently fold output comes out in whatever
+  order the shards yield. Add a `sort by <expr>` (and maybe `limit N`)
+  stage so queries like "ten slowest endpoints" or "error counts
+  descending" are expressible without post-processing. Sort is naturally
+  a pipeline barrier (you need all the data before you can order it),
+  so it makes sense to apply it after fold or on a bounded raw stream.
+
+- **Time-window filter.** Most practical log analyses want "in the last
+  24 hours" or "between these two timestamps". A dedicated `since "..."`
+  / `until "..."` / `between ... and ...` stage, probably with a
+  configurable field extractor (e.g. `since .ts "1h ago"`), would make
+  this trivial and give the runtime an early-drop opportunity —
+  a bounded timestamp range can be checked against the raw line bytes
+  via a fast regex / byte-scan before any VRL runs. Can't be done with
+  a simple literal search.
+
 ## Other
 
 - `Stage::Discover` currently `todo!()`s — planned Phase 4.
