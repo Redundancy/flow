@@ -73,6 +73,24 @@ glob("logs")
 
 `init { .count = 0 }` is evaluated once at compile time; its output `Kind` becomes the target type for `reduce`, so `.count + 1` type-checks without any `?? 0` fallback noise. Every new group key is seeded by cloning the pre-computed initial state — no VRL at runtime.
 
+### Time-window filter before JSON parse
+
+Every log query eventually wants "in the last hour" or "between these two dates". `since` / `until` pull the timestamp straight out of raw bytes — no JSON parse, no VRL — so out-of-window lines are dropped before any downstream work:
+
+```
+glob("logs")
+| read_lines
+| since .ts "1h ago"
+| map { . = parse_json!(string!(.line)) }
+| fold by .component
+    init { .count = 0 }
+    reduce { .count = .count + 1 }
+```
+
+For JSON logs `since .ts "..."` does a SIMD needle-scan for `"ts":` and parses the integer or ISO string that follows (~5 ns/event). Text logs use positional extractors: `@leading` for "timestamp is the first token" (unix int or ISO), `@bracketed` for "first `[...]` content", `@clf` for Apache / nginx Common Log Format.
+
+Time values: relative (`"1h ago"`, `"24h ago"`, `"7d ago"`, `"now"`) or absolute (`"2024-01-15"`, `"2024-01-15T10:30:00Z"`). Relative forms are resolved once at pipeline compile time.
+
 ### Compute a max *and* a count per key in one pass
 
 ```
@@ -104,6 +122,10 @@ One pipeline, stages joined by `|`:
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
+| `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`. Byte-level extraction — no JSON parse needed |
+| `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
+
+`<source>` is either `.field` (JSON needle scan), `@leading` (first token on the line), `@bracketed` (first `[...]` content), or `@clf` (Apache Common Log Format).
 
 Events travel between stages in chunks of 1024 across bounded channels, with parallel workers per stage. Set `FLOW_TIMING=1` to get a per-stage events-in/out / work-time / send-wait / recv-wait breakdown on stderr.
 

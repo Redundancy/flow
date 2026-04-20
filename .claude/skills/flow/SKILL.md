@@ -48,6 +48,16 @@ One pipeline, stages joined by `|`:
 | `filter { VRL }` | Keep events where VRL evaluates to true |
 | `map { VRL }` | Replace the event body with VRL's result |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
+| `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`, extracted directly from raw bytes |
+| `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
+
+Time-window `<source>` options:
+- `.ts` / `.timestamp` / `.<fieldname>` — JSON needle scan for `"<fieldname>":`, handles both bare integers and quoted ISO strings. Works on raw JSON bytes before any `map`.
+- `@leading` — timestamp is the first token on the line (unix int or ISO prefix). Python / Log4j / Logback / unix-style app logs.
+- `@bracketed` — first `[...]` content parsed as unix int or ISO.
+- `@clf` — Apache / nginx Common Log Format: `[15/Jan/2024:14:30:22 +0000]`.
+
+Time-value strings: `"1h ago"`, `"30m ago"`, `"2d ago"`, `"now"`, or absolute ISO like `"2024-01-15"`, `"2024-01-15T10:30:00Z"`. Relative times are resolved once at pipeline compile time.
 
 Pipelines that do **not** end in `fold` emit their surviving events in
 grep-style `path:line_number:content` on stdout by default. So
@@ -111,6 +121,20 @@ glob("logs")
     init { .count = 0 }
     reduce { .count = .count + 1 }
 ```
+
+### Time-window filter on JSON logs
+
+```
+glob("logs")
+| read_lines
+| since .ts "24h ago"
+| map { . = parse_json!(string!(.line)) }
+| fold by .level
+    init { .count = 0 }
+    reduce { .count = .count + 1 }
+```
+
+Put `since` / `until` **before** `map { . = parse_json!(...) }`. It extracts the timestamp by scanning the raw bytes for `"ts":` and dropping out-of-window lines before the expensive JSON parse ever runs.
 
 ### Multi-key aggregation with two counters
 

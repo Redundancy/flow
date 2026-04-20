@@ -1,5 +1,5 @@
 use chumsky::prelude::*;
-use crate::ast::{Pipeline, Stage};
+use crate::ast::{Pipeline, Stage, TimeSource};
 
 pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
     let str_val = just('"')
@@ -77,6 +77,31 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .ignore_then(str_val.clone().padded())
         .map(Stage::Search);
 
+    let time_source = choice((
+        just('@').ignore_then(text::ident()).try_map(|name: String, span| {
+            match name.as_str() {
+                "leading"   => Ok(TimeSource::Leading),
+                "bracketed" => Ok(TimeSource::Bracketed),
+                "clf"       => Ok(TimeSource::Clf),
+                _ => Err(Simple::custom(span, format!(
+                    "unknown time source @{} (expected @leading, @bracketed, or @clf)", name))),
+            }
+        }),
+        field.clone().map(|f| TimeSource::Field(f)),
+    ));
+
+    let since_stage = text::keyword("since")
+        .padded()
+        .ignore_then(time_source.clone().padded())
+        .then(str_val.clone().padded())
+        .map(|(source, time)| Stage::Since { source, time });
+
+    let until_stage = text::keyword("until")
+        .padded()
+        .ignore_then(time_source.clone().padded())
+        .then(str_val.clone().padded())
+        .map(|(source, time)| Stage::Until { source, time });
+
     let stage = choice((
         glob,
         read_lines,
@@ -86,6 +111,8 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         fold_stage,
         discover_stage,
         search_stage,
+        since_stage,
+        until_stage,
     ));
 
     stage

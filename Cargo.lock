@@ -947,6 +947,7 @@ dependencies = [
  "anyhow",
  "bstr",
  "bytes",
+ "chrono",
  "chumsky",
  "clap",
  "crossbeam-channel",

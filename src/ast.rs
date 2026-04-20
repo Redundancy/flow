@@ -21,6 +21,27 @@ pub enum Stage {
     /// `memchr::memmem::Finder` so a hit costs tens of ns instead of the
     /// ~2.7 µs VRL `contains` path.
     Search(String),
+    /// Keep events whose timestamp is >= the resolved bound.
+    Since { source: TimeSource, time: String },
+    /// Keep events whose timestamp is <= the resolved bound.
+    Until { source: TimeSource, time: String },
+}
+
+/// How to locate the timestamp in an event's raw bytes. Determined at parse
+/// time from the DSL source; one of these becomes the extractor used by the
+/// runtime stage.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeSource {
+    /// `.field` — a JSON-shaped needle scan for `"field":` (bare name).
+    Field(String),
+    /// `@leading` — timestamp is the first token on the line (unix int
+    /// or ISO-prefixed string). Covers Python/Log4j/Logback/unix app logs.
+    Leading,
+    /// `@bracketed` — first `[...]` content parsed as unix int or ISO.
+    Bracketed,
+    /// `@clf` — Apache / nginx Common Log Format: first `[...]` content
+    /// parsed as `DD/Mon/YYYY:HH:MM:SS ±ZZZZ`.
+    Clf,
 }
 
 #[derive(Debug, Clone, PartialEq)]

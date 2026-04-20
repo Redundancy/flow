@@ -246,6 +246,42 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         eprintln!("Error: search stage must follow a reading stage.");
                     }
                 }
+                Stage::Since { source, time } => {
+                    let bound = stages::timewindow::resolve_time(&time)?;
+                    let extractor = Arc::new(stages::timewindow::compile_extractor(&source));
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("since", timing_enabled);
+                        all_stats.push(st.clone());
+                        s.spawn(move || {
+                            stages::timewindow::timewindow_stage(
+                                in_rx, tx, extractor, bound,
+                                stages::timewindow::Comparison::AtOrAfter, st,
+                            );
+                        });
+                        event_rx_opt = Some(rx);
+                    } else {
+                        eprintln!("Error: since stage must follow a reading stage.");
+                    }
+                }
+                Stage::Until { source, time } => {
+                    let bound = stages::timewindow::resolve_time(&time)?;
+                    let extractor = Arc::new(stages::timewindow::compile_extractor(&source));
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("until", timing_enabled);
+                        all_stats.push(st.clone());
+                        s.spawn(move || {
+                            stages::timewindow::timewindow_stage(
+                                in_rx, tx, extractor, bound,
+                                stages::timewindow::Comparison::AtOrBefore, st,
+                            );
+                        });
+                        event_rx_opt = Some(rx);
+                    } else {
+                        eprintln!("Error: until stage must follow a reading stage.");
+                    }
+                }
                 Stage::Discover(_) => {
                     todo!("Discover stage is planned for Phase 4.");
                 }

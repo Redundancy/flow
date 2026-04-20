@@ -50,14 +50,13 @@
   a pipeline barrier (you need all the data before you can order it),
   so it makes sense to apply it after fold or on a bounded raw stream.
 
-- **Time-window filter.** Most practical log analyses want "in the last
-  24 hours" or "between these two timestamps". A dedicated `since "..."`
-  / `until "..."` / `between ... and ...` stage, probably with a
-  configurable field extractor (e.g. `since .ts "1h ago"`), would make
-  this trivial and give the runtime an early-drop opportunity —
-  a bounded timestamp range can be checked against the raw line bytes
-  via a fast regex / byte-scan before any VRL runs. Can't be done with
-  a simple literal search.
+- ~~**Time-window filter.**~~ Done. `since` / `until` stages with
+  four extractor forms: `.field` (JSON needle scan), `@leading`
+  (unix-int or ISO prefix), `@bracketed` (first `[...]`), and
+  `@clf` (Apache CLF). Relative (`"1h ago"`) and absolute time
+  values resolved once at pipeline compile time. Per-event cost
+  ~5 ns on the text corpus. Syslog (`Mon DD HH:MM:SS`, no year)
+  and custom strftime formats left for later.
 
 ## Other
 
