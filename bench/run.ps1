@@ -90,5 +90,12 @@ Run-Scenario count-all      json-small/large   large
 Run-Scenario group-by-level jsonl/small        small
 Run-Scenario group-by-level jsonl/medium       medium
 
+# chained: search + since + fold — exercises stage fusion (3 pure stages
+# collapse to one worker pool) and gives the runtime room to beat a
+# naive serial loop in the baseline scripts.
+Run-Scenario chained        text/small         small
+Run-Scenario chained        text/medium        medium
+Run-Scenario chained        text/large         large
+
 Write-Host ""
 Write-Host "Done. Results in bench\results\*.md" -ForegroundColor Green

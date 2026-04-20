@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use crossbeam_channel::{bounded, Receiver};
 use std::collections::BTreeMap;
+use memchr::memmem::Finder;
 use vrl::compiler::Program;
 use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
@@ -8,6 +9,8 @@ use vrl::value::{Kind, Value};
 use crate::ast::{Pipeline, Stage};
 use crate::event::{Chunk, EventData, FileMetadata, CHANNEL_DEPTH};
 use crate::stages;
+use crate::stages::fused::PureOp;
+use crate::stages::timewindow::{self, Comparison};
 use crate::stats::{self, StageStats};
 
 pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
@@ -140,6 +143,26 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         let (meta_tx, meta_rx) = bounded::<Arc<FileMetadata>>(1000);
         let mut meta_rx_opt: Option<Receiver<Arc<FileMetadata>>> = Some(meta_rx);
         let mut event_rx_opt: Option<Receiver<Chunk>> = None;
+        // Adjacent pure stages (search/filter/map/since/until) accumulate
+        // here and are spawned together as a single fused worker pool the
+        // moment a non-pure stage appears or the pipeline ends.
+        let mut pending_pure: Vec<PureOp> = Vec::new();
+
+        macro_rules! flush_pure {
+            () => {
+                if !pending_pure.is_empty() {
+                    let ops = Arc::new(std::mem::take(&mut pending_pure));
+                    let in_rx = event_rx_opt
+                        .take()
+                        .expect("pure stages must follow a reading stage");
+                    let (tx_new, rx_new) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    s.spawn(move || {
+                        stages::fused::fused_stage(in_rx, tx_new, ops);
+                    });
+                    event_rx_opt = Some(rx_new);
+                }
+            };
+        }
 
         for stage in pipeline.stages {
             match stage {
@@ -178,34 +201,43 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     }
                 }
                 Stage::Map(vrl_src) => {
-                    let program = compile_vrl(&vrl_src)?;
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
-                    if let Some(in_rx) = event_rx_opt.take() {
-                        let st = StageStats::new("map", timing_enabled);
-                        all_stats.push(st.clone());
-                        s.spawn(move || {
-                            stages::transform::map_stage(in_rx, tx, Arc::new(program), st);
-                        });
-                        event_rx_opt = Some(rx);
-                    } else {
-                        eprintln!("Error: map stage must follow a reading stage.");
-                    }
+                    let program = Arc::new(compile_vrl(&vrl_src)?);
+                    let st = StageStats::new("map", timing_enabled);
+                    all_stats.push(st.clone());
+                    pending_pure.push(PureOp::Map { program, stats: st });
                 }
                 Stage::Filter(vrl_src) => {
-                    let program = compile_vrl(&vrl_src)?;
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
-                    if let Some(in_rx) = event_rx_opt.take() {
-                        let st = StageStats::new("filter", timing_enabled);
-                        all_stats.push(st.clone());
-                        s.spawn(move || {
-                            stages::transform::filter_stage(in_rx, tx, Arc::new(program), st);
-                        });
-                        event_rx_opt = Some(rx);
-                    } else {
-                        eprintln!("Error: filter stage must follow a reading stage.");
-                    }
+                    let program = Arc::new(compile_vrl(&vrl_src)?);
+                    let st = StageStats::new("filter", timing_enabled);
+                    all_stats.push(st.clone());
+                    pending_pure.push(PureOp::Filter { program, stats: st });
+                }
+                Stage::Search(pattern) => {
+                    let finder = Arc::new(Finder::new(pattern.as_bytes()).into_owned());
+                    let st = StageStats::new("search", timing_enabled);
+                    all_stats.push(st.clone());
+                    pending_pure.push(PureOp::Search { finder, stats: st });
+                }
+                Stage::Since { source, time } => {
+                    let bound = timewindow::resolve_time(&time)?;
+                    let extractor = Arc::new(timewindow::compile_extractor(&source));
+                    let st = StageStats::new("since", timing_enabled);
+                    all_stats.push(st.clone());
+                    pending_pure.push(PureOp::TimeWindow {
+                        extractor, bound, cmp: Comparison::AtOrAfter, stats: st,
+                    });
+                }
+                Stage::Until { source, time } => {
+                    let bound = timewindow::resolve_time(&time)?;
+                    let extractor = Arc::new(timewindow::compile_extractor(&source));
+                    let st = StageStats::new("until", timing_enabled);
+                    all_stats.push(st.clone());
+                    pending_pure.push(PureOp::TimeWindow {
+                        extractor, bound, cmp: Comparison::AtOrBefore, stats: st,
+                    });
                 }
                 Stage::Fold { by, init, reduce } => {
+                    flush_pure!();
                     let mut by_programs = Vec::new();
                     for expr in by {
                         let prog = compile_vrl(&expr)?;
@@ -233,60 +265,17 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         eprintln!("Error: fold stage must follow a reading stage.");
                     }
                 }
-                Stage::Search(pattern) => {
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
-                    if let Some(in_rx) = event_rx_opt.take() {
-                        let st = StageStats::new("search", timing_enabled);
-                        all_stats.push(st.clone());
-                        s.spawn(move || {
-                            stages::search::search_stage(in_rx, tx, pattern, st);
-                        });
-                        event_rx_opt = Some(rx);
-                    } else {
-                        eprintln!("Error: search stage must follow a reading stage.");
-                    }
-                }
-                Stage::Since { source, time } => {
-                    let bound = stages::timewindow::resolve_time(&time)?;
-                    let extractor = Arc::new(stages::timewindow::compile_extractor(&source));
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
-                    if let Some(in_rx) = event_rx_opt.take() {
-                        let st = StageStats::new("since", timing_enabled);
-                        all_stats.push(st.clone());
-                        s.spawn(move || {
-                            stages::timewindow::timewindow_stage(
-                                in_rx, tx, extractor, bound,
-                                stages::timewindow::Comparison::AtOrAfter, st,
-                            );
-                        });
-                        event_rx_opt = Some(rx);
-                    } else {
-                        eprintln!("Error: since stage must follow a reading stage.");
-                    }
-                }
-                Stage::Until { source, time } => {
-                    let bound = stages::timewindow::resolve_time(&time)?;
-                    let extractor = Arc::new(stages::timewindow::compile_extractor(&source));
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
-                    if let Some(in_rx) = event_rx_opt.take() {
-                        let st = StageStats::new("until", timing_enabled);
-                        all_stats.push(st.clone());
-                        s.spawn(move || {
-                            stages::timewindow::timewindow_stage(
-                                in_rx, tx, extractor, bound,
-                                stages::timewindow::Comparison::AtOrBefore, st,
-                            );
-                        });
-                        event_rx_opt = Some(rx);
-                    } else {
-                        eprintln!("Error: until stage must follow a reading stage.");
-                    }
-                }
                 Stage::Discover(_) => {
+                    flush_pure!();
                     todo!("Discover stage is planned for Phase 4.");
                 }
             }
         }
+
+        // Any pure stages trailing the pipeline (no fold, just a chain of
+        // filter/search/map) need their own fused worker spawned so events
+        // flow to the sink.
+        flush_pure!();
 
         // Sink. Structured events (fold aggregates, parsed JSON, etc.) are
         // rendered via VRL's Display on stdout. Raw events — events that

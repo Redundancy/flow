@@ -1,10 +1,4 @@
-use std::sync::Arc;
-use std::time::Instant;
-use crossbeam_channel::{Receiver, Sender};
 use memchr::{memchr, memmem::Finder};
-
-use crate::event::{Chunk, EventData, CHUNK_SIZE};
-use crate::stats::StageStats;
 
 /// Which direction the bound cuts. Runtime compares extracted timestamp
 /// (unix seconds) against `bound` and drops the event on the other side.
@@ -187,70 +181,6 @@ fn parse_clf(bytes: &[u8]) -> Option<i64> {
     DateTime::parse_from_str(s, "%d/%b/%Y:%H:%M:%S %z")
         .ok()
         .map(|dt| dt.timestamp())
-}
-
-/// The runtime stage. Workers consume chunks, apply the extractor to each
-/// Raw event, and forward those inside the window. Structured events pass
-/// through unchanged — they'll have been parsed upstream, at which point
-/// a VRL-based `filter { .ts > ... }` is the right tool.
-pub fn timewindow_stage(
-    rx: Receiver<Chunk>,
-    tx: Sender<Chunk>,
-    extractor: Arc<Extractor>,
-    bound: i64,
-    cmp: Comparison,
-    stats: Arc<StageStats>,
-) {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            let rx = rx.clone();
-            let tx = tx.clone();
-            let stats = stats.clone();
-            let extractor = extractor.clone();
-
-            s.spawn(move || {
-                loop {
-                    let t_recv = Instant::now();
-                    let chunk = match rx.recv() {
-                        Ok(c) => c,
-                        Err(_) => break,
-                    };
-                    stats.add_recv_wait(t_recv.elapsed());
-                    stats.add_in(chunk.len() as u64);
-
-                    let mut out: Chunk = Vec::with_capacity(CHUNK_SIZE);
-                    stats.time_work(|| {
-                        for event in chunk {
-                            let keep = match &event.data {
-                                EventData::Raw(line) => match extractor.extract(line) {
-                                    Some(ts) => match cmp {
-                                        Comparison::AtOrAfter => ts >= bound,
-                                        Comparison::AtOrBefore => ts <= bound,
-                                    },
-                                    None => false, // drop unparseable — the user asked for a window
-                                },
-                                EventData::Structured(_) => true, // let downstream VRL decide
-                            };
-                            if keep {
-                                out.push(event);
-                            }
-                        }
-                    });
-
-                    if !out.is_empty() {
-                        let emitted = out.len() as u64;
-                        let t_send = Instant::now();
-                        if tx.send(out).is_err() {
-                            break;
-                        }
-                        stats.add_send_wait(t_send.elapsed());
-                        stats.add_out(emitted);
-                    }
-                }
-            });
-        }
-    });
 }
 
 /// Compile a `TimeSource` into a runtime extractor. Field paths are lowered

@@ -50,6 +50,17 @@
   a pipeline barrier (you need all the data before you can order it),
   so it makes sense to apply it after fold or on a bounded raw stream.
 
+- **Filename-timestamp early drop.** Log files commonly carry date/time
+  tokens in their names (`app.log.2024-01-15`, `access_log_20240115`,
+  `2024/01/15/access.log`, `app-2024-01-15T10-30-00.log`). A pipeline with
+  `since` / `until` can use that to prune entire files at the glob /
+  read boundary — never open or mmap them at all. For a year of daily
+  logs on a "last 24 h" query, this turns 365 file reads into 1. Either
+  a heuristic (find a date-ish pattern in the path) or a user-supplied
+  `filename_ts "%Y-%m-%d"` hint passed to glob / read_lines. Composes
+  with the existing per-line `since` byte-scan: files that straddle
+  the boundary still get line-level filtering.
+
 - ~~**Time-window filter.**~~ Done. `since` / `until` stages with
   four extractor forms: `.field` (JSON needle scan), `@leading`
   (unix-int or ISO prefix), `@bracketed` (first `[...]`), and
