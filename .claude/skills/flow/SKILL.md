@@ -53,6 +53,7 @@ One pipeline, stages joined by `|`:
 | `sort by <path> [desc] [limit N]` | Order events by an integer key; `limit N` for top-K |
 | `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`, extracted directly from raw bytes |
 | `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
+| `between <source> "<from>" .. "<to>"` | Sugar for `since … \| until …` with a shared source |
 
 Time-window `<source>` options:
 - `.ts` / `.timestamp` / `.<fieldname>` — JSON needle scan for `"<fieldname>":`, handles both bare integers and quoted ISO strings. Works on raw JSON bytes before any `map`.
@@ -61,6 +62,14 @@ Time-window `<source>` options:
 - `@clf` — Apache / nginx Common Log Format: `[15/Jan/2024:14:30:22 +0000]`.
 
 Time-value strings: `"1h ago"`, `"30m ago"`, `"2d ago"`, `"now"`, or absolute ISO like `"2024-01-15"`, `"2024-01-15T10:30:00Z"`. Relative times are resolved once at pipeline compile time.
+
+For a tight bounded window prefer `between`:
+
+```
+| between .ts "2024-01-15T10:00:00Z" .. "2024-01-15T11:00:00Z"
+```
+
+It lowers to a `since` + `until` sharing the same source, so you can't accidentally type two different field names for the two bounds.
 
 Pipelines that do **not** end in `fold` emit their surviving events in
 grep-style `path:line_number:content` on stdout by default. So

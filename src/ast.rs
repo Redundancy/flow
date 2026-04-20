@@ -25,6 +25,11 @@ pub enum Stage {
     Since { source: TimeSource, time: String },
     /// Keep events whose timestamp is <= the resolved bound.
     Until { source: TimeSource, time: String },
+    /// Sugar for `since <source> <from> | until <source> <to>` — lowered
+    /// to two consecutive time-window ops by the compiler. The DSL form
+    /// `between .ts "X" .. "Y"` keeps the interval visually tight and
+    /// removes the risk of mis-spelling the source twice.
+    Between { source: TimeSource, from: String, to: String },
     /// Sort events by a VRL-evaluated integer key. A barrier stage — all
     /// upstream events must arrive before any can be emitted. `limit` turns
     /// on the bounded-heap top-K path instead of a full sort.

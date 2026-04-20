@@ -142,6 +142,7 @@ One pipeline, stages joined by `|`:
 | `sort by <path> [desc] [limit N]` | Order events by an integer-valued path; `limit N` truncates to top N |
 | `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`. Byte-level extraction — no JSON parse needed |
 | `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
+| `between <source> "<from>" .. "<to>"` | Sugar for `since … \| until …` — one visual unit for a bounded interval |
 
 `<source>` is either `.field` (JSON needle scan), `@leading` (first token on the line), `@bracketed` (first `[...]` content), or `@clf` (Apache Common Log Format).
 

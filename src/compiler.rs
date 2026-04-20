@@ -262,6 +262,29 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         extractor, bound, cmp: Comparison::AtOrBefore, stats: st,
                     });
                 }
+                Stage::Between { source, from, to } => {
+                    // Lower to a since op + until op sharing the same
+                    // compiled extractor. Two stats rows appear in the
+                    // FLOW_TIMING summary (`since` / `until`) so the
+                    // diagnostics remain granular.
+                    let from_bound = timewindow::resolve_time(&from)?;
+                    let to_bound = timewindow::resolve_time(&to)?;
+                    let extractor = Arc::new(timewindow::compile_extractor(&source));
+                    let st_since = StageStats::new("since", timing_enabled);
+                    let st_until = StageStats::new("until", timing_enabled);
+                    all_stats.push(st_since.clone());
+                    all_stats.push(st_until.clone());
+                    pending_pure.push(PureOp::TimeWindow {
+                        extractor: extractor.clone(),
+                        bound: from_bound,
+                        cmp: Comparison::AtOrAfter,
+                        stats: st_since,
+                    });
+                    pending_pure.push(PureOp::TimeWindow {
+                        extractor, bound: to_bound,
+                        cmp: Comparison::AtOrBefore, stats: st_until,
+                    });
+                }
                 Stage::Fold { by, init, reduce } => {
                     flush_pure!();
                     let mut by_programs = Vec::new();

@@ -102,6 +102,14 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then(str_val.clone().padded())
         .map(|(source, time)| Stage::Until { source, time });
 
+    let between_stage = text::keyword("between")
+        .padded()
+        .ignore_then(time_source.clone().padded())
+        .then(str_val.clone().padded())
+        .then_ignore(just("..").padded())
+        .then(str_val.clone().padded())
+        .map(|((source, from), to)| Stage::Between { source, from, to });
+
     // `parse_json` lowers to a map that replaces each raw event's body
     // with the parsed JSON structure. Sugar at parse time so the fused
     // worker pool sees a plain Map and benefits from chunked VRL.
@@ -178,6 +186,7 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         search_stage,
         since_stage,
         until_stage,
+        between_stage,
         parse_json_stage,
         count_stage,
         sort_stage,
