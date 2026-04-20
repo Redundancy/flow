@@ -7,7 +7,8 @@ use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
 use vrl::value::{Kind, Value};
 use crate::ast::{Pipeline, Stage};
-use crate::event::{Chunk, EventData, FileMetadata, CHANNEL_DEPTH};
+use crate::config;
+use crate::event::{Chunk, EventData, FileMetadata};
 use crate::stages;
 use crate::stages::fused::PureOp;
 use crate::stages::timewindow::{self, Comparison};
@@ -181,7 +182,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     let in_rx = event_rx_opt
                         .take()
                         .expect("pure stages must follow a reading stage");
-                    let (tx_new, rx_new) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    let (tx_new, rx_new) = bounded::<Chunk>(config::channel_depth());
                     s.spawn(move || {
                         stages::fused::fused_stage(in_rx, tx_new, ops);
                     });
@@ -201,7 +202,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     });
                 }
                 Stage::ReadLines => {
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(meta_in) = meta_rx_opt.take() {
                         let st = StageStats::new("read_lines", timing_enabled);
                         all_stats.push(st.clone());
@@ -214,7 +215,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     }
                 }
                 Stage::ReadFile => {
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(meta_in) = meta_rx_opt.take() {
                         let st = StageStats::new("read_file", timing_enabled);
                         all_stats.push(st.clone());
@@ -302,7 +303,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     let reduce_program = Arc::new(compile_vrl_for_fold_reduce(&reduce, init_kind)?);
                     let initial_state = Arc::new(initial_state);
 
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("fold", timing_enabled);
                         all_stats.push(st.clone());
@@ -317,7 +318,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 Stage::Sort { by, desc, limit } => {
                     flush_pure!();
                     let key_program = Arc::new(compile_vrl_for_sort_key(&by)?);
-                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(in_rx) = event_rx_opt.take() {
                         let st = StageStats::new("sort", timing_enabled);
                         all_stats.push(st.clone());

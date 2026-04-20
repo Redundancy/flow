@@ -1,5 +1,6 @@
 mod ast;
 mod compiler;
+mod config;
 mod event;
 mod parser;
 mod stages;

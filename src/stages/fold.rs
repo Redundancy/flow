@@ -8,10 +8,9 @@ use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
 use std::collections::BTreeMap;
+use crate::config;
 use crate::event::{Chunk, Event, EventData};
 use crate::stats::StageStats;
-
-const SHARDS: usize = 32;
 
 /// The fold stage computes a grouping key from each event (`by_programs`),
 /// creates an initial state on first sighting of that key (`init_program`),
@@ -19,11 +18,11 @@ const SHARDS: usize = 32;
 ///
 /// Concurrency is split two ways:
 ///   * Multiple worker threads race to consume chunks from the channel.
-///   * A sharded map (SHARDS mutexes) lets different keys update state
-///     without contending. To amortise lock acquisition we bucket each
-///     incoming chunk by shard index up front, then take each shard's
-///     lock exactly once per chunk — cutting single-shard contention
-///     (e.g. `fold by []`) from O(events-per-chunk) to O(1).
+///   * A sharded map (`config::fold_shards()` mutexes) lets different keys
+///     update state without contending. Per chunk we bucket events by
+///     shard index up front, then take each shard's lock exactly once —
+///     cutting single-shard contention (e.g. `fold by []`) from
+///     O(events-per-chunk) to O(1).
 pub fn fold_stage(
     rx: Receiver<Chunk>,
     tx: Sender<Chunk>,
@@ -32,8 +31,9 @@ pub fn fold_stage(
     reduce_program: Arc<Program>,
     stats: Arc<StageStats>,
 ) {
+    let shards_count = config::fold_shards();
     let shards: Arc<Vec<Mutex<HashMap<Vec<Value>, Value>>>> = Arc::new(
-        (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+        (0..shards_count).map(|_| Mutex::new(HashMap::new())).collect(),
     );
 
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -59,7 +59,7 @@ pub fn fold_stage(
                 // index into the event-values vector so the closure in
                 // `time_work` can find the precomputed event payload.
                 let mut buckets: Vec<Vec<(Vec<Value>, usize)>> =
-                    (0..SHARDS).map(|_| Vec::new()).collect();
+                    (0..shards_count).map(|_| Vec::new()).collect();
 
                 loop {
                     let t_recv = Instant::now();
@@ -93,7 +93,7 @@ pub fn fold_stage(
 
                             let mut hasher = DefaultHasher::new();
                             by_key.hash(&mut hasher);
-                            let shard_idx = (hasher.finish() as usize) % SHARDS;
+                            let shard_idx = (hasher.finish() as usize) % shards_count;
 
                             let idx = event_values.len();
                             event_values.push(event_value);

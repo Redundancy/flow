@@ -6,10 +6,9 @@ use crossbeam_channel::{Receiver, Sender};
 use memmap2::MmapOptions;
 use rayon::prelude::*;
 
-use crate::event::{Chunk, Event, FileMetadata, CHUNK_SIZE};
+use crate::config;
+use crate::event::{Chunk, Event, FileMetadata};
 use crate::stats::StageStats;
-
-const TINY_FILE_THRESHOLD: u64 = 16 * 1024; // 16KB
 
 /// Read a whole file's bytes as a `Bytes` handle. For mmap-sized files this
 /// wraps the Mmap via `Bytes::from_owner` so that subsequent line-slicing
@@ -17,7 +16,7 @@ const TINY_FILE_THRESHOLD: u64 = 16 * 1024; // 16KB
 fn read_bytes(meta: &FileMetadata) -> anyhow::Result<Bytes> {
     let mut file = File::open(&meta.path)?;
 
-    if meta.size < TINY_FILE_THRESHOLD {
+    if meta.size < config::tiny_file_threshold() {
         use std::io::Read;
         let mut buffer = Vec::with_capacity(meta.size as usize);
         file.read_to_end(&mut buffer)?;
@@ -67,7 +66,7 @@ pub fn read_lines_stage(rx: Receiver<Arc<FileMetadata>>, tx: Sender<Chunk>, stat
         };
 
         let slice = full.as_ref();
-        let mut chunk: Chunk = Vec::with_capacity(CHUNK_SIZE);
+        let mut chunk: Chunk = Vec::with_capacity(config::chunk_size());
         let mut line_number = 1usize;
         let mut emitted = 0u64;
 
@@ -76,10 +75,10 @@ pub fn read_lines_stage(rx: Receiver<Arc<FileMetadata>>, tx: Sender<Chunk>, stat
             chunk.push(Event::new_raw(meta.clone(), line_bytes, line_number));
             line_number += 1;
 
-            if chunk.len() >= CHUNK_SIZE {
+            if chunk.len() >= config::chunk_size() {
                 emitted += chunk.len() as u64;
                 let ts = Instant::now();
-                let full_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_SIZE));
+                let full_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(config::chunk_size()));
                 if tx.send(full_chunk).is_err() {
                     stats.add_out(emitted);
                     return;
