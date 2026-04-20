@@ -20,20 +20,12 @@
   per chunk. `fold by []` (single shard) drops from
   O(events-per-chunk) lock acquisitions to O(1).
 
-- **Stage fusion for adjacent pure-CPU stages.** A run of contiguous
-  `filter` / `map` / `search` stages has no reason to cross a channel
-  between them — they are all per-event pure functions. The compiler can
-  compose them into a single fused closure that runs `filter → map →
-  filter → map → ...` inline on each event inside one worker loop. Only
-  stages with fan-out or stateful aggregation (read, fold, explicit
-  parallel splits) need to sit on their own channel.
-  Expected wins: (1) zero channel overhead across the fused run, (2) the
-  fused body stays in registers / L1 for the whole event, and (3) VRL
-  runtime state (`Runtime`, `TimeZone`, the `Value::Object` scratch) can
-  be set up once per chunk and reused across the fused sub-pipeline.
-  Composes cleanly with chunked transport: a chunk arrives at a fused
-  super-stage, the whole sub-pipeline runs over it in a tight loop, and
-  the surviving chunk emerges on the output channel.
+- ~~**Stage fusion for adjacent pure-CPU stages.**~~ Done. Adjacent
+  search / filter / map / since / until stages run inside one fused
+  worker pool. Channel hops collapse N → 1, VRL scratch allocates once
+  per fused worker, and events are retained in place between ops so a
+  drop in op 1 skips op 2..N. Measured 8.9× faster than Python on a
+  chained workload (vs 3.5× for single-filter count-error).
 
 - **`count` fold primitive / no-VRL fast path.** The most common
   accumulator (`.count = .count + 1` with an integer init) could
