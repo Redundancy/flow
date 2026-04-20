@@ -35,12 +35,13 @@
 
 ## Features
 
-- **Sort / top-K stage.** Currently fold output comes out in whatever
-  order the shards yield. Add a `sort by <expr>` (and maybe `limit N`)
-  stage so queries like "ten slowest endpoints" or "error counts
-  descending" are expressible without post-processing. Sort is naturally
-  a pipeline barrier (you need all the data before you can order it),
-  so it makes sense to apply it after fold or on a bounded raw stream.
+- ~~**Sort / top-K stage.**~~ Done. `sort by <path> [desc] [limit N]`,
+  with VRL-compiled path extraction so `.state.count` works. Full sort
+  today; bounded heap for top-K deferred until a workload justifies it.
+
+- ~~**`count` sugar.**~~ Done. `count` and `count by <fields>` lower to
+  the canonical counter fold at parse time so downstream optimisations
+  (init pre-eval, shard batching) apply automatically.
 
 - **Filename-timestamp early drop.** Log files commonly carry date/time
   tokens in their names (`app.log.2024-01-15`, `access_log_20240115`,

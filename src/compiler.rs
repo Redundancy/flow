@@ -105,6 +105,32 @@ pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Resu
     }
 }
 
+/// Compile the `by` expression of a sort stage. Target kind is permissive
+/// (any_object) because sort typically runs after fold whose output shape
+/// isn't statically known — nested paths like `.state.count` still resolve
+/// dynamically at runtime.
+pub fn compile_vrl_for_sort_key(src: &str) -> anyhow::Result<Program> {
+    let builtins = vrl::stdlib::all();
+    let target_kind = Kind::any_object();
+    let metadata_kind = Kind::object(BTreeMap::new());
+    let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
+    let config = CompileConfig::default();
+
+    match vrl::compiler::compile_with_external(src, &builtins, &external, config) {
+        Ok(res) => {
+            if !res.warnings.is_empty() {
+                let formatter = vrl::diagnostic::Formatter::new(src, res.warnings).colored();
+                eprintln!("VRL Warnings (sort key):\n{}", formatter);
+            }
+            Ok(res.program)
+        }
+        Err(errs) => {
+            let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
+            anyhow::bail!("VRL Sort Key Compilation Error:\n{}", formatter);
+        }
+    }
+}
+
 /// Evaluate a compiled `init` program once against an empty target to
 /// produce the concrete initial state, then derive its `Kind`. This runs
 /// at pipeline compile time (not per-group) so we catch init errors early
@@ -263,6 +289,21 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         event_rx_opt = Some(rx);
                     } else {
                         eprintln!("Error: fold stage must follow a reading stage.");
+                    }
+                }
+                Stage::Sort { by, desc, limit } => {
+                    flush_pure!();
+                    let key_program = Arc::new(compile_vrl_for_sort_key(&by)?);
+                    let (tx, rx) = bounded::<Chunk>(CHANNEL_DEPTH);
+                    if let Some(in_rx) = event_rx_opt.take() {
+                        let st = StageStats::new("sort", timing_enabled);
+                        all_stats.push(st.clone());
+                        s.spawn(move || {
+                            stages::sort::sort_stage(in_rx, tx, key_program, desc, limit, st);
+                        });
+                        event_rx_opt = Some(rx);
+                    } else {
+                        eprintln!("Error: sort stage must follow a reading stage.");
                     }
                 }
                 Stage::Discover(_) => {

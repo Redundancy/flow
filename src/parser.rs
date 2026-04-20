@@ -102,6 +102,71 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then(str_val.clone().padded())
         .map(|(source, time)| Stage::Until { source, time });
 
+    // `parse_json` lowers to a map that replaces each raw event's body
+    // with the parsed JSON structure. Sugar at parse time so the fused
+    // worker pool sees a plain Map and benefits from chunked VRL.
+    let parse_json_stage = text::keyword("parse_json")
+        .padded()
+        .map(|_| Stage::Map("parse_json!(.line)".to_string()));
+
+    // `count` is pure sugar: `count` alone → `fold by init { .count = 0 }
+    // reduce { .count = .count + 1 }`; `count by .level` adds the
+    // grouping keys. Lowered at parse time so the runtime sees a plain
+    // Fold and all the downstream optimisations (init pre-evaluation,
+    // shard batching, etc.) apply automatically.
+    let count_stage = text::keyword("count")
+        .padded()
+        .ignore_then(
+            text::keyword("by")
+                .padded()
+                .ignore_then(field.clone().separated_by(just(',').padded()))
+                .or_not(),
+        )
+        .map(|by_opt| Stage::Fold {
+            by: by_opt.unwrap_or_default(),
+            init: ".count = 0".to_string(),
+            reduce: ".count = .count + 1".to_string(),
+        });
+
+    // sort by <dotted.path> [desc|asc] [limit N]
+    // The `by` expression is stored as a VRL source string and compiled
+    // normally; at runtime the sort stage evaluates it per event to pull
+    // the sort key. Multi-segment paths like `.state.count` work because
+    // VRL handles them natively.
+    let sort_path = just('.')
+        .ignore_then(text::ident())
+        .then(just('.').ignore_then(text::ident()).repeated())
+        .map(|(first, rest): (String, Vec<String>)| {
+            let mut out = format!(".{}", first);
+            for seg in rest {
+                out.push('.');
+                out.push_str(&seg);
+            }
+            out
+        });
+
+    let sort_dir = choice((
+        text::keyword("desc").to(true),
+        text::keyword("asc").to(false),
+    ));
+
+    let sort_limit = text::keyword("limit")
+        .padded()
+        .ignore_then(text::int::<char, Simple<char>>(10))
+        .map(|s: String| s.parse::<usize>().unwrap());
+
+    let sort_stage = text::keyword("sort")
+        .padded()
+        .ignore_then(text::keyword("by").padded())
+        .ignore_then(sort_path.padded())
+        .then(sort_dir.padded().or_not())
+        .then(sort_limit.padded().or_not())
+        .map(|((by, desc), limit)| Stage::Sort {
+            by,
+            desc: desc.unwrap_or(false),
+            limit,
+        });
+
     let stage = choice((
         glob,
         read_lines,
@@ -113,6 +178,9 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         search_stage,
         since_stage,
         until_stage,
+        parse_json_stage,
+        count_stage,
+        sort_stage,
     ));
 
     stage

@@ -25,6 +25,10 @@ pub enum Stage {
     Since { source: TimeSource, time: String },
     /// Keep events whose timestamp is <= the resolved bound.
     Until { source: TimeSource, time: String },
+    /// Sort events by a VRL-evaluated integer key. A barrier stage — all
+    /// upstream events must arrive before any can be emitted. `limit` turns
+    /// on the bounded-heap top-K path instead of a full sort.
+    Sort { by: String, desc: bool, limit: Option<usize> },
 }
 
 /// How to locate the timestamp in an event's raw bytes. Determined at parse

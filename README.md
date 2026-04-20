@@ -4,7 +4,7 @@ A declarative log-analysis pipeline that runs faster than the Python an agent wo
 
 ## Why
 
-When you ask a code agent "find all the auth errors in last week's logs" or "which components are slowest after 2am", it usually answers by writing Python or PowerShell. Before running it you have to read it: does it shell out, does it iterate correctly, does it open network sockets, does it import anything it shouldn't. That review tax compounds with every question.
+When you ask a code agent "find all the auth errors in last week's logs" or "which components are slowest after 2am", it usually answers by writing Python or PowerShell. Before running it you have to read the code and convince yourself it won't shell out, hit the network, or clobber a file. That review tax compounds with every question — and the answer is almost always yes, it's safe, but you can't know that without reading it.
 
 `flow` turns the same questions into a declarative pipeline over a small DSL. The agent writes a few lines you can glance at and trust:
 
@@ -12,12 +12,10 @@ When you ask a code agent "find all the auth errors in last week's logs" or "whi
 glob("logs")
 | read_lines
 | search "ERROR"
-| fold by
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| count
 ```
 
-The DSL has no loops, no imports, no subprocess spawning, no network I/O. Just file discovery, byte scanning, and VRL (Vector Remap Language) for the transforms. Auditing is a glance, not a code review.
+The DSL is a read-only sandbox. It can open files you point it at, scan their bytes, and produce aggregates. It cannot write files, spawn processes, open sockets, or evaluate arbitrary code. That means you don't audit an agent-written query for safety — it cannot do anything unsafe. You just read it to learn what it asks of your data.
 
 It is also just faster. On a 168 MB text corpus, `flow` counts matching lines in 187 ms — **5.7× faster than the equivalent Python script, 9.5× faster than PowerShell**. On a JSON-lines corpus with a parse + group-by aggregation it is **4.8× faster than Python and 109× faster than PowerShell's `ConvertFrom-Json`** per-line path.
 
@@ -52,10 +50,8 @@ Most log lines aren't interesting. `search` is a SIMD byte scan (`memchr::memmem
 glob("logs")
 | read_lines
 | search "ERROR"
-| map { . = parse_json!(string!(.line)) }
-| fold by .component
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| parse_json
+| count by .component
 ```
 
 On 56 MB of JSON lines this runs in ~77 ms end-to-end — the 80 % of lines that don't contain `ERROR` never enter the JSON parser.
@@ -65,10 +61,8 @@ On 56 MB of JSON lines this runs in ~77 ms end-to-end — the 80 % of lines that
 ```
 glob("logs")
 | read_lines
-| map { . = parse_json!(string!(.line)) }
-| fold by .level, .component
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| parse_json
+| count by .level, .component
 ```
 
 `init { .count = 0 }` is evaluated once at compile time; its output `Kind` becomes the target type for `reduce`, so `.count + 1` type-checks without any `?? 0` fallback noise. Every new group key is seeded by cloning the pre-computed initial state — no VRL at runtime.
@@ -81,33 +75,54 @@ Every log query eventually wants "in the last hour" or "between these two dates"
 glob("logs")
 | read_lines
 | since .ts "1h ago"
-| map { . = parse_json!(string!(.line)) }
-| fold by .component
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| parse_json
+| count by .component
 ```
 
 For JSON logs `since .ts "..."` does a SIMD needle-scan for `"ts":` and parses the integer or ISO string that follows (~5 ns/event). Text logs use positional extractors: `@leading` for "timestamp is the first token" (unix int or ISO), `@bracketed` for "first `[...]` content", `@clf` for Apache / nginx Common Log Format.
 
 Time values: relative (`"1h ago"`, `"24h ago"`, `"7d ago"`, `"now"`) or absolute (`"2024-01-15"`, `"2024-01-15T10:30:00Z"`). Relative forms are resolved once at pipeline compile time.
 
+### Top 5 loudest components in the last hour
+
+```
+glob("logs")
+| read_lines
+| since .ts "1h ago"
+| parse_json
+| count by .component
+| sort by .state.count desc limit 5
+```
+
+Output is five rows, loudest first. `count` is sugar for the idiomatic counter fold; `sort` is a barrier stage that runs after fold. `limit 5` truncates after the sort.
+
 ### Compute a max *and* a count per key in one pass
 
 ```
 glob("logs")
 | read_lines
-| map { . = parse_json!(string!(.line)) }
-| filter { .latency_ms > 1000 }
+| parse_json
+| filter { int!(.latency_ms) > 1000 }
 | fold by .component
-    init { .count = 0, .max_ms = 0 }
+    init { .count = 0; .max_ms = 0 }
     reduce {
       .count = .count + 1
-      incoming = to_int(%latency_ms) ?? 0
+      incoming = to_int(%latency_ms)
       if incoming > .max_ms { .max_ms = incoming }
     }
 ```
 
-`.` is the mutable accumulator; `%` is the incoming event. The pipeline does JSON parse + field filter + two-field accumulation over the entire corpus in a single pass.
+`.` is the mutable accumulator; `%` is the incoming event. One pass does JSON parse, latency filter, and a two-field accumulation per component. Running this against a 40 k-line JSON-lines corpus produces one row per component:
+
+```
+{ "_key": ["db"], "state": { "count": 6397, "max_ms": 4999 } }
+{ "_key": ["api"], "state": { "count": 6408, "max_ms": 4999 } }
+{ "_key": ["worker"], "state": { "count": 6372, "max_ms": 4999 } }
+{ "_key": ["frontend"], "state": { "count": 6372, "max_ms": 4999 } }
+{ "_key": ["auth"], "state": { "count": 6366, "max_ms": 4997 } }
+Pipeline finished. Emitted 5 events.
+Execution Complete in 64.7ms
+```
 
 ## Language
 
@@ -121,7 +136,10 @@ One pipeline, stages joined by `|`:
 | `search "literal"` | SIMD substring filter; drops non-matches before any VRL |
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
+| `parse_json` | Sugar for `map { . = parse_json!(.line) }` — parse each raw line as JSON |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
+| `count [by <fields>]` | Sugar for the most common fold shape — `.count = .count + 1` |
+| `sort by <path> [desc] [limit N]` | Order events by an integer-valued path; `limit N` truncates to top N |
 | `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`. Byte-level extraction — no JSON parse needed |
 | `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
 

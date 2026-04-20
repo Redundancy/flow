@@ -47,7 +47,10 @@ One pipeline, stages joined by `|`:
 | `search "literal"` | SIMD substring filter (memchr); drops non-matches before VRL |
 | `filter { VRL }` | Keep events where VRL evaluates to true |
 | `map { VRL }` | Replace the event body with VRL's result |
+| `parse_json` | Sugar for `map { . = parse_json!(.line) }` — replaces each raw line's body with its parsed JSON structure |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
+| `count [by <fields>]` | Sugar for the common counter fold (`.count = .count + 1`) |
+| `sort by <path> [desc] [limit N]` | Order events by an integer key; `limit N` for top-K |
 | `since <source> "<time>"` | Keep events whose timestamp ≥ `<time>`, extracted directly from raw bytes |
 | `until <source> "<time>"` | Keep events whose timestamp ≤ `<time>` |
 
@@ -92,20 +95,32 @@ default sink because there is no trailing `fold`.
 glob("logs")
 | read_lines
 | search "ERROR"
-| fold by
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| count
 ```
+
+`count` lowers to the equivalent fold at parse time; prefer it for readability.
+
+### Top N groups by count
+
+```
+glob("logs")
+| read_lines
+| parse_json
+| count by .component
+| sort by .state.count desc limit 10
+```
+
+After `fold` (or `count by …`), each event has the shape `{ "_key": [...], "state": {...} }`. Sort on `.state.count` (or any other accumulator field).
+
+### Equivalent fold form — use this when you need a non-count accumulator
 
 ### Count JSON log entries by level
 
 ```
 glob("logs")
 | read_lines
-| map { . = parse_json!(string!(.line)) }
-| fold by .level
-    init { .count = 0 }
-    reduce { .count = .count + 1 }
+| parse_json
+| count by .level
 ```
 
 ### Pre-filter with SIMD before JSON parse
@@ -116,7 +131,7 @@ Use this pattern whenever only a small fraction of lines will match — `search`
 glob("logs")
 | read_lines
 | search "ERROR"
-| map { . = parse_json!(string!(.line)) }
+| parse_json
 | fold by .component
     init { .count = 0 }
     reduce { .count = .count + 1 }
@@ -128,7 +143,7 @@ glob("logs")
 glob("logs")
 | read_lines
 | since .ts "24h ago"
-| map { . = parse_json!(string!(.line)) }
+| parse_json
 | fold by .level
     init { .count = 0 }
     reduce { .count = .count + 1 }
@@ -141,7 +156,7 @@ Put `since` / `until` **before** `map { . = parse_json!(...) }`. It extracts the
 ```
 glob("logs")
 | read_lines
-| map { . = parse_json!(string!(.line)) }
+| parse_json
 | fold by .level, .component
     init { .count = 0, .total_latency = 0 }
     reduce {
