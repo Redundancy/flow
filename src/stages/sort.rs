@@ -28,7 +28,14 @@ pub fn sort_stage(
 ) {
     let mut runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
     let tz = TimeZone::default();
-    let mut meta = Value::Object(BTreeMap::new());
+    // Pre-populated `%` metadata: scratch updated in place per event.
+    let mut meta = {
+        let mut obj = BTreeMap::new();
+        obj.insert("path".into(), Value::Null);
+        obj.insert("size".into(), Value::Null);
+        obj.insert("line_number".into(), Value::Null);
+        Value::Object(obj)
+    };
     let mut secrets = Secrets::new();
 
     let mut buffer: Vec<(i64, Event)> = Vec::new();
@@ -82,17 +89,22 @@ fn extract_key(
     secrets: &mut Secrets,
     program: &Program,
 ) -> i64 {
+    // `.` = event body; file-level facts live on `%` (updated below).
     let mut event_value = match &event.data {
-        EventData::Raw(line) => {
-            let mut obj = BTreeMap::new();
-            obj.insert("line".into(), Value::Bytes(line.clone()));
-            obj.insert("path".into(), Value::Bytes(event.meta.path_bytes.clone()));
-            obj.insert("size".into(), Value::Integer(event.meta.size as i64));
-            obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
-            Value::Object(obj)
-        }
+        EventData::Raw(line) => Value::Bytes(line.clone()),
         EventData::Structured(val) => val.clone(),
     };
+    if let Value::Object(obj) = meta {
+        if let Some(v) = obj.get_mut("path") {
+            *v = Value::Bytes(event.meta.path_bytes.clone());
+        }
+        if let Some(v) = obj.get_mut("size") {
+            *v = Value::Integer(event.meta.size as i64);
+        }
+        if let Some(v) = obj.get_mut("line_number") {
+            *v = Value::Integer(event.line_number as i64);
+        }
+    }
     let mut target = TargetValueRef {
         value: &mut event_value,
         metadata: meta,

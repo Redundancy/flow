@@ -47,7 +47,9 @@ One pipeline, stages joined by `|`:
 | `search "literal"` | SIMD substring filter (memchr); drops non-matches before VRL |
 | `filter { VRL }` | Keep events where VRL evaluates to true |
 | `map { VRL }` | Replace the event body with VRL's result |
-| `parse_json` | Sugar for `map { . = parse_json!(.line) }` — replaces each raw line's body with its parsed JSON structure |
+| `parse_json` | Sugar for `map { . = parse_json!(.) }` — replaces `.` with the parsed JSON structure |
+| `discover(paths = <expr>)` | Feed new file paths back into the pipeline from an event's VRL-extracted field (single path or array). Monitor + dedup + cycle-safe termination. |
+| `search "literal" context N` | Grep-style: emit N lines before and N after each match |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 | `count [by <fields>]` | Sugar for the common counter fold (`.count = .count + 1`) |
 | `sort by <path> [desc] [limit N]` | Order events by an integer key; `limit N` for top-K |
@@ -75,6 +77,13 @@ Pipelines that do **not** end in `fold` emit their surviving events in
 grep-style `path:line_number:content` on stdout by default. So
 `glob("logs") | read_lines | search "ERROR"` already produces visible
 output — no extra stage required.
+
+**VRL data model** (Vector convention): `.` is the event body (raw line
+bytes after `read_lines`, or whatever a prior `map` / `parse_json` set
+it to). `%` is file-level metadata: `%path`, `%size`, `%line_number`.
+Replacing `.` via `map` doesn't affect `%`, so file context survives
+transforms. Paths in `fold by` / `count by` / `sort by` accept both
+roots and arbitrary depth: `.meta.region`, `%path`, `.state.count`.
 
 Inside VRL blocks the bindings are:
 

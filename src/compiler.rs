@@ -1,6 +1,9 @@
+use std::path::PathBuf;
 use std::sync::Arc;
-use crossbeam_channel::{bounded, Receiver};
+use std::sync::atomic::AtomicUsize;
+use crossbeam_channel::{bounded, unbounded, Receiver};
 use std::collections::BTreeMap;
+use dashmap::DashSet;
 use memchr::memmem::Finder;
 use vrl::compiler::Program;
 use vrl::compiler::state::ExternalEnv;
@@ -14,21 +17,31 @@ use crate::stages::fused::PureOp;
 use crate::stages::timewindow::{self, Comparison};
 use crate::stats::{self, StageStats};
 
-pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
-    
+/// Build the `%` metadata kind seen by filter / map / sort / discover / fold-by
+/// VRL programs. We put file-level facts here — path, size of the file, and
+/// the 1-based line number of this event — so replacing `.` via a map never
+/// loses them. Matches Vector's `. = body, % = metadata` convention.
+fn event_metadata_kind() -> Kind {
     let mut fields = BTreeMap::new();
-    fields.insert("line".into(), Kind::bytes());
     fields.insert("path".into(), Kind::bytes());
     fields.insert("size".into(), Kind::integer());
     fields.insert("line_number".into(), Kind::integer());
-    
-    let target_kind = Kind::object(fields);
-    let metadata_kind = Kind::object(BTreeMap::new());
-    
+    Kind::object(fields)
+}
+
+pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
+    let builtins = vrl::stdlib::all();
+
+    // `.` can be anything: bytes for a raw read_lines event, or whatever the
+    // user's prior map / parse_json set it to. Permissive target keeps the
+    // compiler out of the way and pushes type discipline into the VRL
+    // source itself (via `!` / `??` where needed).
+    let target_kind = Kind::any();
+    let metadata_kind = event_metadata_kind();
+
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
     let config = CompileConfig::default();
-    
+
     let result = vrl::compiler::compile_with_external(src, &builtins, &external, config);
     match result {
         Ok(res) => {
@@ -73,20 +86,18 @@ pub fn compile_vrl_for_fold_init(src: &str) -> anyhow::Result<Program> {
     }
 }
 
-/// Compile the `reduce` block of a fold. The target kind is supplied by
-/// the caller — it is whatever the compiled `init` block actually produces
-/// when evaluated, so `.count + 1` type-checks without requiring the user
-/// to write `?? 0` or `int!` noise.
+/// Compile the `reduce` block of a fold. Target kind is whatever the
+/// compiled `init` block actually produces (so `.count + 1` type-checks
+/// without `?? 0` noise). Metadata is the incoming *event body* — this
+/// is the one place we deviate from the "%" = file-metadata convention,
+/// because reduce fundamentally needs both state (target) and event
+/// (metadata) and we have only two slots.
 pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
 
-    let mut fields = BTreeMap::new();
-    fields.insert("line".into(), Kind::bytes());
-    fields.insert("path".into(), Kind::bytes());
-    fields.insert("size".into(), Kind::integer());
-    fields.insert("line_number".into(), Kind::integer());
-
-    let metadata_kind = Kind::object(fields);
+    // Metadata in reduce is the incoming event body. Users reach file-level
+    // fields via an upstream `map { .path = %path }` — rare in practice.
+    let metadata_kind = Kind::any();
 
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
     let config = CompileConfig::default();
@@ -106,14 +117,41 @@ pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Resu
     }
 }
 
-/// Compile the `by` expression of a sort stage. Target kind is permissive
-/// (any_object) because sort typically runs after fold whose output shape
-/// isn't statically known — nested paths like `.state.count` still resolve
+/// Compile a discover path expression. Target kind is permissive because
+/// discover commonly runs after `map` / `parse_json` which restructures
+/// the event. File-level facts are available as `%path` etc.
+pub fn compile_vrl_for_discover_path(src: &str) -> anyhow::Result<Program> {
+    let builtins = vrl::stdlib::all();
+
+    let target_kind = Kind::any();
+    let metadata_kind = event_metadata_kind();
+
+    let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
+    let config = CompileConfig::default();
+
+    match vrl::compiler::compile_with_external(src, &builtins, &external, config) {
+        Ok(res) => {
+            if !res.warnings.is_empty() {
+                let formatter = vrl::diagnostic::Formatter::new(src, res.warnings).colored();
+                eprintln!("VRL Warnings (discover path):\n{}", formatter);
+            }
+            Ok(res.program)
+        }
+        Err(errs) => {
+            let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
+            anyhow::bail!("VRL Discover Path Compilation Error:\n{}", formatter);
+        }
+    }
+}
+
+/// Compile the `by` expression of a sort stage. Target is permissive
+/// because sort typically runs after fold whose output shape isn't
+/// statically known — nested paths like `.state.count` resolve
 /// dynamically at runtime.
 pub fn compile_vrl_for_sort_key(src: &str) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
-    let target_kind = Kind::any_object();
-    let metadata_kind = Kind::object(BTreeMap::new());
+    let target_kind = Kind::any();
+    let metadata_kind = event_metadata_kind();
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
     let config = CompileConfig::default();
 
@@ -165,9 +203,57 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
     let timing_enabled = stats::enabled_from_env();
     let mut all_stats: Vec<Arc<StageStats>> = Vec::new();
 
+    // Detect feedback-loop topology at compile time: only discover
+    // pipelines need the quiescence monitor.
+    let has_discover = pipeline
+        .stages
+        .iter()
+        .any(|s| matches!(s, Stage::Discover(_)));
+
     std::thread::scope(|s| -> anyhow::Result<()> {
-        // We initialize channels lazily depending on the stages.
-        let (meta_tx, meta_rx) = bounded::<Arc<FileMetadata>>(1000);
+        // Meta channel: read_lines / read_file consume. In non-discover
+        // pipelines glob writes directly. In discover mode the monitor
+        // is the *sole* sender, with glob and discover writing to side
+        // channels the monitor drains into meta.
+        let (meta_tx, meta_rx) = unbounded::<Arc<FileMetadata>>();
+        // Shared dedup — every producer (glob and every discover stage)
+        // inserts on first sight so a path only enters the pipeline once,
+        // even if glob and a discover both name the same file.
+        let seen: Arc<DashSet<PathBuf>> = Arc::new(DashSet::new());
+        // Shared in-flight work counter. Incremented before a unit of
+        // work (a path or a chunk) is handed off; decremented after it
+        // has been fully consumed by the last stage that could trigger
+        // further discovery. Only read by the discover-mode monitor.
+        let in_flight: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+
+        // In discover mode we split the source channels so glob's
+        // natural drop (walker finished) closes `glob_rx` at the
+        // monitor — no AtomicBool "glob_done" needed — and discover's
+        // feedback path is fully mediated by the monitor so the old
+        // cycle (discover holds meta_tx → meta_tx never closes)
+        // disappears.
+        let (glob_side_tx, glob_side_rx) = unbounded::<Arc<FileMetadata>>();
+        let (discover_tx, discover_rx) = unbounded::<Arc<FileMetadata>>();
+
+        // Glob writes either directly into meta (non-discover mode)
+        // or into its own side channel (discover mode).
+        let glob_target: crossbeam_channel::Sender<Arc<FileMetadata>> =
+            if has_discover { glob_side_tx } else { meta_tx.clone() };
+
+        if has_discover {
+            let glob_rx = glob_side_rx.clone();
+            let discover_rx = discover_rx.clone();
+            let meta_tx = meta_tx.clone();
+            let in_flight = in_flight.clone();
+            s.spawn(move || {
+                stages::monitor::monitor_loop(glob_rx, discover_rx, meta_tx, in_flight);
+            });
+        }
+        // Drop our side-channel references so only the intended
+        // producers hold them open.
+        drop(glob_side_rx);
+        drop(discover_rx);
+
         let mut meta_rx_opt: Option<Receiver<Arc<FileMetadata>>> = Some(meta_rx);
         let mut event_rx_opt: Option<Receiver<Chunk>> = None;
         // Adjacent pure stages (search/filter/map/since/until) accumulate
@@ -183,8 +269,9 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         .take()
                         .expect("pure stages must follow a reading stage");
                     let (tx_new, rx_new) = bounded::<Chunk>(config::channel_depth());
+                    let in_flight = in_flight.clone();
                     s.spawn(move || {
-                        stages::fused::fused_stage(in_rx, tx_new, ops);
+                        stages::fused::fused_stage(in_rx, tx_new, ops, in_flight);
                     });
                     event_rx_opt = Some(rx_new);
                 }
@@ -194,20 +281,23 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         for stage in pipeline.stages {
             match stage {
                 Stage::Glob(pattern) => {
-                    let tx = meta_tx.clone();
+                    let tx = glob_target.clone();
+                    let seen = seen.clone();
+                    let in_flight = in_flight.clone();
                     let st = StageStats::new("glob", timing_enabled);
                     all_stats.push(st.clone());
                     s.spawn(move || {
-                        stages::glob::glob_stage(&pattern, tx, st);
+                        stages::glob::glob_stage(&pattern, tx, seen, in_flight, st);
                     });
                 }
                 Stage::ReadLines => {
                     let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(meta_in) = meta_rx_opt.take() {
+                        let in_flight = in_flight.clone();
                         let st = StageStats::new("read_lines", timing_enabled);
                         all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::read::read_lines_stage(meta_in, tx, st);
+                            stages::read::read_lines_stage(meta_in, tx, in_flight, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -217,10 +307,11 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 Stage::ReadFile => {
                     let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(meta_in) = meta_rx_opt.take() {
+                        let in_flight = in_flight.clone();
                         let st = StageStats::new("read_file", timing_enabled);
                         all_stats.push(st.clone());
                         s.spawn(move || {
-                            stages::read::read_file_stage(meta_in, tx, st);
+                            stages::read::read_file_stage(meta_in, tx, in_flight, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
@@ -239,11 +330,29 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     all_stats.push(st.clone());
                     pending_pure.push(PureOp::Filter { program, stats: st });
                 }
-                Stage::Search(pattern) => {
-                    let finder = Arc::new(Finder::new(pattern.as_bytes()).into_owned());
-                    let st = StageStats::new("search", timing_enabled);
-                    all_stats.push(st.clone());
-                    pending_pure.push(PureOp::Search { finder, stats: st });
+                Stage::Search { pattern, context } => {
+                    if context == 0 {
+                        // Fused, zero-overhead path for the common case.
+                        let finder = Arc::new(Finder::new(pattern.as_bytes()).into_owned());
+                        let st = StageStats::new("search", timing_enabled);
+                        all_stats.push(st.clone());
+                        pending_pure.push(PureOp::Search { finder, stats: st });
+                    } else {
+                        // context > 0 needs per-file state; run as its own
+                        // single-worker stage (see stages/context.rs for why).
+                        flush_pure!();
+                        let st = StageStats::new("search+context", timing_enabled);
+                        all_stats.push(st.clone());
+                        let (tx, rx) = bounded::<Chunk>(config::channel_depth());
+                        if let Some(in_rx) = event_rx_opt.take() {
+                            s.spawn(move || {
+                                stages::context::context_stage(in_rx, tx, pattern, context, st);
+                            });
+                            event_rx_opt = Some(rx);
+                        } else {
+                            eprintln!("Error: search stage must follow a reading stage.");
+                        }
+                    }
                 }
                 Stage::Since { source, time } => {
                     let bound = timewindow::resolve_time(&time)?;
@@ -330,9 +439,28 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         eprintln!("Error: sort stage must follow a reading stage.");
                     }
                 }
-                Stage::Discover(_) => {
+                Stage::Discover(vrl_expr) => {
                     flush_pure!();
-                    todo!("Discover stage is planned for Phase 4.");
+                    let path_program = Arc::new(compile_vrl_for_discover_path(&vrl_expr)?);
+                    let st = StageStats::new("discover", timing_enabled);
+                    all_stats.push(st.clone());
+                    let (tx, rx) = bounded::<Chunk>(config::channel_depth());
+                    if let Some(in_rx) = event_rx_opt.take() {
+                        // Discover announces new paths on the discover
+                        // side channel; the monitor drains it into the
+                        // meta channel. This is what breaks the cycle.
+                        let meta_out = discover_tx.clone();
+                        let seen = seen.clone();
+                        let in_flight_d = in_flight.clone();
+                        s.spawn(move || {
+                            stages::discover::discover_stage(
+                                in_rx, tx, meta_out, seen, in_flight_d, path_program, st,
+                            );
+                        });
+                        event_rx_opt = Some(rx);
+                    } else {
+                        eprintln!("Error: discover stage must follow a reading stage.");
+                    }
                 }
             }
         }

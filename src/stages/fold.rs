@@ -50,8 +50,16 @@ pub fn fold_stage(
                 let mut by_runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let mut reduce_runtime = Runtime::new(vrl::compiler::state::RuntimeState::default());
                 let tz = TimeZone::default();
-                // Per-worker scratch, reused across every event.
-                let mut by_meta = Value::Object(BTreeMap::new());
+                // `by` sees Vector-style `.` = event body, `%` = file
+                // metadata. Pre-populate the metadata map so per-event
+                // refreshes are in-place value swaps.
+                let mut by_meta = {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("path".into(), Value::Null);
+                    obj.insert("size".into(), Value::Null);
+                    obj.insert("line_number".into(), Value::Null);
+                    Value::Object(obj)
+                };
                 let mut by_secrets = Secrets::new();
                 let mut reduce_secrets = Secrets::new();
 
@@ -75,6 +83,18 @@ pub fn fold_stage(
                         //    No locks held during this pass.
                         let mut event_values: Vec<Value> = Vec::with_capacity(chunk.len());
                         for event in &chunk {
+                            // Refresh `%` (file metadata) in place for this event.
+                            if let Value::Object(obj) = &mut by_meta {
+                                if let Some(v) = obj.get_mut("path") {
+                                    *v = Value::Bytes(event.meta.path_bytes.clone());
+                                }
+                                if let Some(v) = obj.get_mut("size") {
+                                    *v = Value::Integer(event.meta.size as i64);
+                                }
+                                if let Some(v) = obj.get_mut("line_number") {
+                                    *v = Value::Integer(event.line_number as i64);
+                                }
+                            }
                             let mut event_value = build_event_value(event);
 
                             let mut by_key = Vec::with_capacity(by_programs.len());
@@ -167,16 +187,11 @@ pub fn fold_stage(
     }
 }
 
+/// `.` = event body; file-level facts live on `%`. For Raw events that's
+/// just the line bytes; Structured events are carried through unchanged.
 fn build_event_value(event: &Event) -> Value {
     match &event.data {
-        EventData::Raw(line) => {
-            let mut obj = BTreeMap::new();
-            obj.insert("line".into(), Value::Bytes(line.clone()));
-            obj.insert("path".into(), Value::Bytes(event.meta.path_bytes.clone()));
-            obj.insert("size".into(), Value::Integer(event.meta.size as i64));
-            obj.insert("line_number".into(), Value::Integer(event.line_number as i64));
-            Value::Object(obj)
-        }
+        EventData::Raw(line) => Value::Bytes(line.clone()),
         EventData::Structured(val) => val.clone(),
     }
 }

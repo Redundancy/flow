@@ -23,9 +23,40 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .padded()
         .map(|s| s.trim().to_string());
 
+    // Single-segment field reference used in a few places (time-source
+    // path, discover field). Kept narrow for those.
     let field = just('.')
         .ignore_then(text::ident())
         .map(|s| format!(".{}", s));
+
+    // Multi-segment path: `.a`, `.a.b.c`, `%path`, `%meta.region`. Used by
+    // `fold by`, `count by`, `sort by`. Accepts either the `.` (event body)
+    // or `%` (event metadata) root so users can aggregate by file-level
+    // facts as naturally as by parsed fields.
+    let multi_path = choice((
+        just('.')
+            .ignore_then(text::ident())
+            .then(just('.').ignore_then(text::ident()).repeated())
+            .map(|(first, rest): (String, Vec<String>)| {
+                let mut out = format!(".{}", first);
+                for seg in rest {
+                    out.push('.');
+                    out.push_str(&seg);
+                }
+                out
+            }),
+        just('%')
+            .ignore_then(text::ident())
+            .then(just('.').ignore_then(text::ident()).repeated())
+            .map(|(first, rest): (String, Vec<String>)| {
+                let mut out = format!("%{}", first);
+                for seg in rest {
+                    out.push('.');
+                    out.push_str(&seg);
+                }
+                out
+            }),
+    ));
 
     let glob = text::keyword("glob")
         .padded()
@@ -52,7 +83,7 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .ignore_then(top_block.clone())
         .map(Stage::Filter);
 
-    let fold_by = field.clone().separated_by(just(',').padded());
+    let fold_by = multi_path.clone().separated_by(just(',').padded());
     let fold_stage = text::keyword("fold")
         .padded()
         .ignore_then(text::keyword("by").padded())
@@ -75,7 +106,17 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
     let search_stage = text::keyword("search")
         .padded()
         .ignore_then(str_val.clone().padded())
-        .map(Stage::Search);
+        .then(
+            text::keyword("context")
+                .padded()
+                .ignore_then(text::int::<char, Simple<char>>(10))
+                .map(|s: String| s.parse::<usize>().unwrap())
+                .or_not(),
+        )
+        .map(|(pattern, context)| Stage::Search {
+            pattern,
+            context: context.unwrap_or(0),
+        });
 
     let time_source = choice((
         just('@').ignore_then(text::ident()).try_map(|name: String, span| {
@@ -110,12 +151,14 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then(str_val.clone().padded())
         .map(|((source, from), to)| Stage::Between { source, from, to });
 
-    // `parse_json` lowers to a map that replaces each raw event's body
-    // with the parsed JSON structure. Sugar at parse time so the fused
-    // worker pool sees a plain Map and benefits from chunked VRL.
+    // `parse_json` lowers to a map that replaces `.` with the parsed
+    // JSON. Under Vector semantics `.` is the event body, so this is
+    // clean: `.` was the raw line bytes, now it's the parsed object.
+    // File-level facts (`%path`, `%line_number`, `%size`) live on `%`
+    // and are untouched by replacing `.`.
     let parse_json_stage = text::keyword("parse_json")
         .padded()
-        .map(|_| Stage::Map("parse_json!(.line)".to_string()));
+        .map(|_| Stage::Map(". = parse_json!(.)".to_string()));
 
     // `count` is pure sugar: `count` alone → `fold by init { .count = 0 }
     // reduce { .count = .count + 1 }`; `count by .level` adds the
@@ -127,7 +170,7 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .ignore_then(
             text::keyword("by")
                 .padded()
-                .ignore_then(field.clone().separated_by(just(',').padded()))
+                .ignore_then(multi_path.clone().separated_by(just(',').padded()))
                 .or_not(),
         )
         .map(|by_opt| Stage::Fold {

@@ -20,7 +20,12 @@ pub enum Stage {
     /// matches directly against the raw payload bytes using
     /// `memchr::memmem::Finder` so a hit costs tens of ns instead of the
     /// ~2.7 µs VRL `contains` path.
-    Search(String),
+    ///
+    /// `context` (default 0) requests grep-style surround: when > 0 the
+    /// compiler routes this stage through a dedicated single-worker
+    /// context stage that emits `context` lines before and `context`
+    /// lines after each match in addition to the match itself.
+    Search { pattern: String, context: usize },
     /// Keep events whose timestamp is >= the resolved bound.
     Since { source: TimeSource, time: String },
     /// Keep events whose timestamp is <= the resolved bound.

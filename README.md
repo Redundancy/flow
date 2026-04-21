@@ -136,7 +136,8 @@ One pipeline, stages joined by `|`:
 | `search "literal"` | SIMD substring filter; drops non-matches before any VRL |
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
-| `parse_json` | Sugar for `map { . = parse_json!(.line) }` — parse each raw line as JSON |
+| `parse_json` | Sugar for `map { . = parse_json!(.) }` — parse the current `.` as JSON |
+| `discover(paths = <expr>)` | Feed new file paths back into the pipeline from an event's extracted VRL value (single path or array) |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 | `count [by <fields>]` | Sugar for the most common fold shape — `.count = .count + 1` |
 | `sort by <path> [desc] [limit N]` | Order events by an integer-valued path; `limit N` truncates to top N |
@@ -147,6 +148,8 @@ One pipeline, stages joined by `|`:
 `<source>` is either `.field` (JSON needle scan), `@leading` (first token on the line), `@bracketed` (first `[...]` content), or `@clf` (Apache Common Log Format).
 
 Events travel between stages in chunks of 1024 across bounded channels, with parallel workers per stage. Set `FLOW_TIMING=1` to get a per-stage events-in/out / work-time / send-wait / recv-wait breakdown on stderr.
+
+**VRL convention** (same as [Vector](https://vector.dev/docs/reference/vrl/)): `.` is the event body — the raw line bytes for a freshly read event, or whatever a prior `map` / `parse_json` set it to. `%` is file-level metadata: `%path`, `%size`, `%line_number`. Replacing `.` via `map` doesn't clobber `%` — file context is preserved across transforms. Both `.` and `%` accept arbitrary depth paths (`.meta.region`, `%path`).
 
 All four runtime constants — chunk size, inter-stage channel depth, fold shard count, and the mmap-vs-buffer file-size threshold — are overridable via `FLOW_CHUNK_SIZE` / `FLOW_CHANNEL_DEPTH` / `FLOW_FOLD_SHARDS` / `FLOW_TINY_FILE_THRESHOLD_BYTES`. Defaults are validated in [bench/results/TUNING.md](bench/results/TUNING.md); deviate only if a sweep shows a win on your workload.
 
