@@ -130,24 +130,25 @@ Most search tools (grep, ripgrep, ag) operate strictly on the files you point at
 
 `discover` turns that into one pipeline stage. Extract a path from an event via VRL, and the path is fed back into the read stage. A shared dedup set prevents revisits (cycles terminate). Non-existent references are silently skipped. The pipeline closes automatically the moment no more work can arrive — no grace period, no heuristic.
 
-The canonical example: a deploy entrypoint that `source`s several helpers, some of which source others in turn. You want to know if any transitively-sourced script contains `rm -rf` — a real security-audit question:
+The canonical example: a deploy entrypoint that `source`s several helpers, some of which source others in turn. You want to know whether any transitively-sourced script contains `rm -rf` — a real security-audit question:
 
 ```
 glob("scripts/deploy.sh")
 | read_lines
-| map {
+| discover(paths = {
     l = string!(.)
-    r = if starts_with(l, "source ") { split!(l, " ")[1] } else { null }
-    . = { "line": l, "ref": r }
-  }
-| discover(paths = .ref)
-| filter { contains(string!(.line), "rm -rf") }
-| count
+    if starts_with(l, "source ") { split!(l, " ")[1] } else { null }
+  })
+| search "rm -rf"
 ```
 
-The map preserves the original line alongside the extracted reference so downstream filters can still inspect content. `discover` queues any new `source`d script into the read stage. `filter` runs against every event of every file reached — including the ones discover pulled in — and `count` reports the total `rm -rf` occurrences across the entire transitive closure.
+`discover`'s `paths = { … }` is a VRL block — it runs against each raw line and returns either the path string to follow or `null` to ignore. The extracted path gets queued back into the read stage; the current event passes through unchanged so `search` (SIMD, operates on the raw line bytes) still sees every line of every file, including those discover pulled in. Matches print grep-style:
 
-Swap the `starts_with("source ")` logic for the include syntax of your toolchain (`#include`, `include::`, `{% include %}`, `import`, `@import`, nginx `include`) and the same pipeline walks that dependency graph instead. For an actual corpus with four scripts (`deploy.sh` → `lib/env.sh`, `lib/logging.sh`, `rollback.sh`; `logging.sh` → `lib/env.sh`), the full graph is traversed in ~8 ms and every real file is processed exactly once, with `env.sh` deduped despite being referenced twice.
+```
+scripts/rollback.sh:2:rm -rf /opt/app.old
+```
+
+Swap the `starts_with("source ")` check for your toolchain's include syntax (`#include`, `include::`, `{% include %}`, `import`, `@import`, nginx `include`) and the same pipeline walks that dependency graph. For a four-script corpus (`deploy.sh` → `lib/env.sh`, `lib/logging.sh`, `rollback.sh`; `logging.sh` → `lib/env.sh`) the full transitive closure is traversed in ~8 ms and every real file is read exactly once — `env.sh` deduped despite being referenced twice.
 
 ## Language
 
@@ -162,7 +163,7 @@ One pipeline, stages joined by `|`:
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
 | `parse_json` | Sugar for `map { . = parse_json!(.) }` — parse the current `.` as JSON |
-| `discover(paths = <expr>)` | Feed new file paths back into the pipeline from an event's extracted VRL value (single path or array) |
+| `discover(paths = <field-or-block>)` | Feed new file paths back into the pipeline. Value is a `.field` accessor, or an inline `{ VRL }` block returning a path string (single), array of strings, or `null` to ignore |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 | `count [by <fields>]` | Sugar for the most common fold shape — `.count = .count + 1` |
 | `sort by <path> [desc] [limit N]` | Order events by an integer-valued path; `limit N` truncates to top N |

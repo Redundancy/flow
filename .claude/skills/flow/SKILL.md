@@ -48,7 +48,7 @@ One pipeline, stages joined by `|`:
 | `filter { VRL }` | Keep events where VRL evaluates to true |
 | `map { VRL }` | Replace the event body with VRL's result |
 | `parse_json` | Sugar for `map { . = parse_json!(.) }` — replaces `.` with the parsed JSON structure |
-| `discover(paths = <expr>)` | Feed new file paths back into the pipeline from an event's VRL-extracted field (single path or array). Monitor + dedup + cycle-safe termination. |
+| `discover(paths = <field-or-block>)` | Feed new file paths back into the pipeline. Accepts either `.field` or an inline `{ VRL }` block returning a path / array / null. Dedup + cycle-safe termination. |
 | `search "literal" context N` | Grep-style: emit N lines before and N after each match |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 | `count [by <fields>]` | Sugar for the common counter fold (`.count = .count + 1`) |

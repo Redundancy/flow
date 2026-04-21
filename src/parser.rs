@@ -94,12 +94,18 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then(top_block.clone())
         .map(|((by, init), reduce)| Stage::Fold { by, init, reduce });
 
+    // `discover(paths = ...)` accepts either a simple field path
+    // (`discover(paths = .ref)`) or a full VRL block for inline
+    // extraction (`discover(paths = { l = string!(.); ... })`). The
+    // block form lets users extract from raw line bytes without an
+    // intermediate `map` that would restructure the event.
+    let discover_paths_expr = choice((top_block.clone(), field.clone()));
     let discover_stage = text::keyword("discover")
         .padded()
         .ignore_then(just('(').padded())
         .ignore_then(text::keyword("paths").padded())
         .ignore_then(just('=').padded())
-        .ignore_then(field.clone())
+        .ignore_then(discover_paths_expr)
         .then_ignore(just(')').padded())
         .map(Stage::Discover);
 
