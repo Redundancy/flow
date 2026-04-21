@@ -136,8 +136,7 @@ The canonical example: a deploy entrypoint that `source`s several helpers, some 
 glob("scripts/deploy.sh")
 | read_lines
 | discover(paths = {
-    l = string!(.)
-    if starts_with(l, "source ") { split!(l, " ")[1] } else { null }
+    if starts_with(., "source ") { split!(., " ")[1] } else { null }
   })
 | search "rm -rf"
 ```

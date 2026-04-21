@@ -117,13 +117,17 @@ pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Resu
     }
 }
 
-/// Compile a discover path expression. Target kind is permissive because
-/// discover commonly runs after `map` / `parse_json` which restructures
-/// the event. File-level facts are available as `%path` etc.
+/// Compile a discover path expression. Target kind is `bytes` — the
+/// common case is `discover(paths = { ... })` running against raw
+/// line bytes straight out of `read_lines`. This lets users write
+/// `starts_with(., "source ")` without a `string!(.)` coercion, since
+/// VRL represents strings as UTF-8 bytes already. Discovery against
+/// a post-map structured `.` is still possible — users coerce
+/// explicitly with `.foo` access and `!` if the type narrows.
 pub fn compile_vrl_for_discover_path(src: &str) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
 
-    let target_kind = Kind::any();
+    let target_kind = Kind::bytes();
     let metadata_kind = event_metadata_kind();
 
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);
