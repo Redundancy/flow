@@ -124,6 +124,31 @@ Pipeline finished. Emitted 5 events.
 Execution Complete in 64.7ms
 ```
 
+### Audit every script transitively sourced by a deploy entrypoint
+
+Most search tools (grep, ripgrep, ag) operate strictly on the files you point at — they don't *follow* references between files. Without a programmable runtime, the natural version of "trace all includes and then check for X" is a recursive shell loop with manual dedup and cycle handling.
+
+`discover` turns that into one pipeline stage. Extract a path from an event via VRL, and the path is fed back into the read stage. A shared dedup set prevents revisits (cycles terminate). Non-existent references are silently skipped. The pipeline closes automatically the moment no more work can arrive — no grace period, no heuristic.
+
+The canonical example: a deploy entrypoint that `source`s several helpers, some of which source others in turn. You want to know if any transitively-sourced script contains `rm -rf` — a real security-audit question:
+
+```
+glob("scripts/deploy.sh")
+| read_lines
+| map {
+    l = string!(.)
+    r = if starts_with(l, "source ") { split!(l, " ")[1] } else { null }
+    . = { "line": l, "ref": r }
+  }
+| discover(paths = .ref)
+| filter { contains(string!(.line), "rm -rf") }
+| count
+```
+
+The map preserves the original line alongside the extracted reference so downstream filters can still inspect content. `discover` queues any new `source`d script into the read stage. `filter` runs against every event of every file reached — including the ones discover pulled in — and `count` reports the total `rm -rf` occurrences across the entire transitive closure.
+
+Swap the `starts_with("source ")` logic for the include syntax of your toolchain (`#include`, `include::`, `{% include %}`, `import`, `@import`, nginx `include`) and the same pipeline walks that dependency graph instead. For an actual corpus with four scripts (`deploy.sh` → `lib/env.sh`, `lib/logging.sh`, `rollback.sh`; `logging.sh` → `lib/env.sh`), the full graph is traversed in ~8 ms and every real file is processed exactly once, with `env.sh` deduped despite being referenced twice.
+
 ## Language
 
 One pipeline, stages joined by `|`:

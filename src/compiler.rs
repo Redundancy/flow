@@ -269,6 +269,14 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         // here and are spawned together as a single fused worker pool the
         // moment a non-pure stage appears or the pipeline ends.
         let mut pending_pure: Vec<PureOp> = Vec::new();
+        // Track whether a `discover` has appeared upstream of the
+        // pending fused block. If it has, chunks arriving at this
+        // fused are *post-discover* — discover already decremented
+        // their in_flight contribution. Passing the monitored counter
+        // to such a fused would cause empty-chunk drops to double-
+        // decrement and the monitor to close early. Switch to an
+        // unmonitored counter whose decrements nobody watches.
+        let mut saw_discover = false;
 
         macro_rules! flush_pure {
             () => {
@@ -278,9 +286,13 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         .take()
                         .expect("pure stages must follow a reading stage");
                     let (tx_new, rx_new) = bounded::<Chunk>(config::channel_depth());
-                    let in_flight = in_flight.clone();
+                    let in_flight_for_fused = if saw_discover {
+                        InFlight::unmonitored()
+                    } else {
+                        in_flight.clone()
+                    };
                     s.spawn(move || {
-                        stages::fused::fused_stage(in_rx, tx_new, ops, in_flight);
+                        stages::fused::fused_stage(in_rx, tx_new, ops, in_flight_for_fused);
                     });
                     event_rx_opt = Some(rx_new);
                 }
@@ -450,6 +462,9 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                 }
                 Stage::Discover(vrl_expr) => {
                     flush_pure!();
+                    // Any downstream fused stages are now post-discover
+                    // and must NOT share the monitored in_flight counter.
+                    saw_discover = true;
                     let path_program = Arc::new(compile_vrl_for_discover_path(&vrl_expr)?);
                     let st = StageStats::new("discover", timing_enabled);
                     all_stats.push(st.clone());
