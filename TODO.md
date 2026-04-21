@@ -43,6 +43,20 @@
   the canonical counter fold at parse time so downstream optimisations
   (init pre-eval, shard batching) apply automatically.
 
+- **Simpler in-flight accounting (per-stage events_in == events_out).**
+  Today the compiler has to know which `fused` stages are pre- vs
+  post-discover so it can hand them the right counter (monitored vs
+  unmonitored). The boundary distinction is load-bearing for
+  correctness but ugly — it leaks the discover-termination invariant
+  into the compiler's stage-emit loop. Alternative: every stage
+  already maintains `events_in` / `events_out` atomics via
+  `StageStats`. The monitor could poll a different invariant — "for
+  every stage, events_in == events_out" — which is equivalent to
+  pipeline-wide quiescence and doesn't care about where discover sits.
+  Needs a clean no-poll wake path (same notify-on-zero trick, but
+  signalled whenever a stage's delta reaches zero) and a cheap check
+  across the stats vector.
+
 - **Filename-timestamp early drop.** Log files commonly carry date/time
   tokens in their names (`app.log.2024-01-15`, `access_log_20240115`,
   `2024/01/15/access.log`, `app-2024-01-15T10-30-00.log`). A pipeline with
