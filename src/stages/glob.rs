@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use crossbeam_channel::Sender;
 use dashmap::DashSet;
 use ignore::WalkBuilder;
 use crate::event::FileMetadata;
+use crate::stages::monitor::InFlight;
 use crate::stats::StageStats;
 
 /// A parallel file discovery stage.
@@ -26,7 +26,7 @@ pub fn glob_stage(
     path: &str,
     tx: Sender<Arc<FileMetadata>>,
     seen: Arc<DashSet<PathBuf>>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
     stats: Arc<StageStats>,
 ) {
     let walker = WalkBuilder::new(path).hidden(false).build_parallel();
@@ -44,11 +44,11 @@ pub fn glob_stage(
                         if !seen.insert(path.clone()) {
                             return ignore::WalkState::Continue;
                         }
-                        in_flight.fetch_add(1, Ordering::AcqRel);
+                        in_flight.inc();
                         let meta = Arc::new(FileMetadata::new(path, metadata.len()));
                         let ts = Instant::now();
                         if tx.send(meta).is_err() {
-                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                            in_flight.dec();
                             return ignore::WalkState::Quit;
                         }
                         stats.add_send_wait(ts.elapsed());

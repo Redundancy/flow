@@ -1,81 +1,161 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
-use crossbeam_channel::{select, Receiver, Sender};
+use crossbeam_channel::{bounded, select, Receiver, Sender};
 
 use crate::event::FileMetadata;
 
+/// Units of discoverable work currently in flight through the pipeline.
+///
+/// Increments happen before any unit of potential discovery work (a path
+/// on glob / discover, a chunk on read_lines / read_file) crosses the
+/// boundary where it becomes observable. Decrements happen after the last
+/// stage that could trigger further discovery is done with it (discover
+/// for chunks, read-stage for files). When the counter crosses to zero,
+/// the optional notifier signals once — that's the monitor's cue to
+/// re-check exit conditions without polling.
+pub struct InFlight {
+    counter: AtomicUsize,
+    notify: Option<Sender<()>>,
+}
+
+impl InFlight {
+    /// Construct a monitored counter: caller gets the counter plus a
+    /// receiver that fires once each time the counter transitions to 0.
+    /// Bounded(1) semantics: duplicate notifications from simultaneous
+    /// decrements coalesce — the monitor only needs to wake once per
+    /// quiescence event to re-check.
+    pub fn monitored() -> (Arc<Self>, Receiver<()>) {
+        let (tx, rx) = bounded::<()>(1);
+        let this = Arc::new(Self {
+            counter: AtomicUsize::new(0),
+            notify: Some(tx),
+        });
+        (this, rx)
+    }
+
+    /// Construct a standalone counter with no notifier — for non-discover
+    /// pipelines where quiescence detection isn't needed. The counter is
+    /// still kept for uniform plumbing but every `dec` is a plain atomic.
+    pub fn unmonitored() -> Arc<Self> {
+        Arc::new(Self {
+            counter: AtomicUsize::new(0),
+            notify: None,
+        })
+    }
+
+    #[inline]
+    pub fn inc(&self) {
+        self.counter.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrement by one; if the counter just transitioned to zero AND
+    /// a notifier is attached, fire a single non-blocking wake on it.
+    /// `try_send` on a full bounded(1) is a no-op, which is exactly
+    /// what we want — any pending notification is enough for the
+    /// monitor to re-check.
+    #[inline]
+    pub fn dec(&self) {
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Some(ref tx) = self.notify {
+                let _ = tx.try_send(());
+            }
+        }
+    }
+
+    #[inline]
+    pub fn load(&self) -> usize {
+        self.counter.load(Ordering::Acquire)
+    }
+}
+
 /// Fan-in + quiescence monitor for discover pipelines.
 ///
-/// Why exists: the discover feedback loop creates a cycle where every
-/// sender on a single meta channel is held by a thread whose only exit
-/// condition is the channel closing. We break the cycle by making the
-/// monitor the *sole* sender on the meta channel — glob and every
-/// discover stage write to their own side-channels that the monitor
-/// drains into meta.
+/// Blocks in a single `select!` that covers glob's side channel,
+/// discover's side channel, and a notification channel the in-flight
+/// counter fires on when it reaches zero. No polling, no sleep —
+/// closure is deterministic.
 ///
-/// Termination is then deterministic:
-///
-///   1. Glob finishes its walker, drops `glob_tx`, so `glob_rx` returns
-///      `Disconnected` once we've drained the last announcement. No
-///      AtomicBool needed — channel close IS the signal.
-///   2. `in_flight` tracks units of work that could still cause a file
-///      to be announced: files in the meta channel not yet fully read,
-///      plus chunks between read_lines and the last discover stage.
-///      Increments happen before a chunk/path is sent, decrements after
-///      the consuming stage is done with it.
-///   3. Once `glob_rx` is drained-and-closed AND `in_flight == 0`, no
-///      further announcement can possibly arrive. We drop `meta_tx`,
-///      meta closes, read stages drain, chunk channels close, discover
-///      stages drop `discover_tx`, and discover_rx closes at our end
-///      (which only triggers after we've already exited).
+/// Exit rule: glob's side channel has drained-and-closed AND the
+/// in-flight counter is zero. Each wakeup (real path or notification)
+/// re-checks the condition at the top of the loop, so a spurious
+/// notification (counter hit zero briefly then went back up) is
+/// harmless — the `select!` below will block again on the next
+/// iteration.
 pub fn monitor_loop(
     glob_rx: Receiver<Arc<FileMetadata>>,
     discover_rx: Receiver<Arc<FileMetadata>>,
+    notify_rx: Receiver<()>,
     meta_tx: Sender<Arc<FileMetadata>>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
 ) {
-    let tick = Duration::from_millis(5);
     let mut glob_closed = false;
 
     loop {
-        if glob_closed {
-            // Drain any path that raced in during the transition.
+        // Exit condition first, so a notification that fires just as
+        // we're about to block goes through cleanly.
+        if glob_closed && in_flight.load() == 0 {
+            // One last drain in case a path arrived between the load
+            // and this drain — the path would be on discover_rx, not
+            // the counter, so we check here.
             while let Ok(path) = discover_rx.try_recv() {
                 if meta_tx.send(path).is_err() {
                     return;
                 }
             }
-            if in_flight.load(Ordering::Acquire) == 0 {
+            if in_flight.load() == 0 {
+                // Dropping meta_tx closes the channel; read stages
+                // see EOF and drain the rest of the pipeline.
                 drop(meta_tx);
                 return;
             }
-            // Still waiting on in-flight chunks/files; sleep a bit and
-            // re-check. Any discover emissions during the wait will
-            // land on discover_rx for the next iteration.
-            std::thread::sleep(tick);
-            continue;
+            // Race: new work arrived between checks — fall through to
+            // the select below.
         }
 
-        // Glob still producing — fan-in with crossbeam's select!.
-        select! {
-            recv(glob_rx) -> msg => match msg {
-                Ok(path) => {
-                    if meta_tx.send(path).is_err() { return; }
+        if !glob_closed {
+            // Glob still producing; wait on either source channel or
+            // the counter notification.
+            select! {
+                recv(glob_rx) -> msg => match msg {
+                    Ok(path) => {
+                        if meta_tx.send(path).is_err() { return; }
+                    }
+                    Err(_) => {
+                        glob_closed = true;
+                    }
+                },
+                recv(discover_rx) -> msg => match msg {
+                    Ok(path) => {
+                        if meta_tx.send(path).is_err() { return; }
+                    }
+                    Err(_) => {
+                        // All discover stages gone while glob still
+                        // open — unusual, but no further path can
+                        // arrive on this channel. Treat as quiescence.
+                        glob_closed = true;
+                    }
+                },
+                recv(notify_rx) -> _ => {
+                    // Counter hit zero; re-check exit at top of loop.
                 }
-                Err(_) => { glob_closed = true; }
-            },
-            recv(discover_rx) -> msg => match msg {
-                Ok(path) => {
-                    if meta_tx.send(path).is_err() { return; }
+            }
+        } else {
+            // Glob finished. Select only on the paths that can still
+            // produce work — leaving glob_rx in the set would spin
+            // because `recv` on a closed channel is always `ready`
+            // with Err.
+            select! {
+                recv(discover_rx) -> msg => match msg {
+                    Ok(path) => {
+                        if meta_tx.send(path).is_err() { return; }
+                    }
+                    Err(_) => { /* fall through to re-check exit */ }
+                },
+                recv(notify_rx) -> _ => {
+                    // Counter hit zero; re-check exit at top of loop.
                 }
-                Err(_) => {
-                    // discover_rx closed while glob still open — means
-                    // all discover stages exited early. Treat the same
-                    // as usual: if in_flight zero we're done.
-                    glob_closed = true;
-                }
-            },
+            }
         }
     }
 }

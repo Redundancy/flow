@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use crossbeam_channel::{bounded, unbounded, Receiver};
 use std::collections::BTreeMap;
 use dashmap::DashSet;
@@ -14,6 +13,7 @@ use crate::config;
 use crate::event::{Chunk, EventData, FileMetadata};
 use crate::stages;
 use crate::stages::fused::PureOp;
+use crate::stages::monitor::InFlight;
 use crate::stages::timewindow::{self, Comparison};
 use crate::stats::{self, StageStats};
 
@@ -220,18 +220,25 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         // inserts on first sight so a path only enters the pipeline once,
         // even if glob and a discover both name the same file.
         let seen: Arc<DashSet<PathBuf>> = Arc::new(DashSet::new());
-        // Shared in-flight work counter. Incremented before a unit of
-        // work (a path or a chunk) is handed off; decremented after it
-        // has been fully consumed by the last stage that could trigger
-        // further discovery. Only read by the discover-mode monitor.
-        let in_flight: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+
+        // In discover mode: a monitored counter that fires a notify
+        // channel every time it reaches zero; the monitor `select!`s
+        // on that channel to wake up without polling. Non-discover
+        // pipelines get an unmonitored counter — stages still call
+        // `.inc` / `.dec` (so the plumbing is uniform) but nothing
+        // watches it.
+        let (in_flight, notify_rx_opt) = if has_discover {
+            let (c, rx) = InFlight::monitored();
+            (c, Some(rx))
+        } else {
+            (InFlight::unmonitored(), None)
+        };
 
         // In discover mode we split the source channels so glob's
         // natural drop (walker finished) closes `glob_rx` at the
-        // monitor — no AtomicBool "glob_done" needed — and discover's
-        // feedback path is fully mediated by the monitor so the old
-        // cycle (discover holds meta_tx → meta_tx never closes)
-        // disappears.
+        // monitor — and discover's feedback path is fully mediated
+        // by the monitor so the old cycle (discover holds meta_tx →
+        // meta_tx never closes) disappears.
         let (glob_side_tx, glob_side_rx) = unbounded::<Arc<FileMetadata>>();
         let (discover_tx, discover_rx) = unbounded::<Arc<FileMetadata>>();
 
@@ -240,13 +247,15 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         let glob_target: crossbeam_channel::Sender<Arc<FileMetadata>> =
             if has_discover { glob_side_tx } else { meta_tx.clone() };
 
-        if has_discover {
+        if let Some(notify_rx) = notify_rx_opt {
             let glob_rx = glob_side_rx.clone();
             let discover_rx = discover_rx.clone();
             let meta_tx = meta_tx.clone();
             let in_flight = in_flight.clone();
             s.spawn(move || {
-                stages::monitor::monitor_loop(glob_rx, discover_rx, meta_tx, in_flight);
+                stages::monitor::monitor_loop(
+                    glob_rx, discover_rx, notify_rx, meta_tx, in_flight,
+                );
             });
         }
         // Drop our side-channel references so only the intended

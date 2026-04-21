@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use dashmap::DashSet;
@@ -10,6 +9,7 @@ use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TargetValueRef, TimeZone};
 
 use crate::event::{Chunk, Event, EventData, FileMetadata};
+use crate::stages::monitor::InFlight;
 use crate::stats::StageStats;
 
 /// Feedback-loop file discovery. Runs a VRL expression against each event
@@ -27,7 +27,7 @@ pub fn discover_stage(
     tx: Sender<Chunk>,
     meta_tx: Sender<Arc<FileMetadata>>,
     seen: Arc<DashSet<PathBuf>>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
     path_program: Arc<Program>,
     stats: Arc<StageStats>,
 ) {
@@ -103,7 +103,7 @@ pub fn discover_stage(
                     // the chunk's own in_flight contribution here is the
                     // load-bearing decrement that lets the monitor see
                     // quiescence when no more work remains.
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    in_flight.dec();
 
                     // Pass-through: forward the chunk unchanged.
                     let emitted = chunk.len() as u64;
@@ -128,10 +128,17 @@ pub fn discover_stage(
 fn emit_path(
     bytes: &[u8],
     seen: &DashSet<PathBuf>,
-    in_flight: &AtomicUsize,
+    in_flight: &InFlight,
     meta_tx: &Sender<Arc<FileMetadata>>,
 ) {
     let Ok(s) = std::str::from_utf8(bytes) else { return };
+    // VRL string splitting often leaves a trailing newline on path
+    // strings extracted from a line — strip whitespace before we
+    // hand the path to the filesystem.
+    let s = s.trim();
+    if s.is_empty() {
+        return;
+    }
     let path = PathBuf::from(s);
     if !seen.insert(path.clone()) {
         // Already processed (or being processed) elsewhere.
@@ -141,13 +148,13 @@ fn emit_path(
         Ok(m) if m.is_file() => m.len(),
         _ => return,
     };
-    in_flight.fetch_add(1, Ordering::AcqRel);
+    in_flight.inc();
     let meta = Arc::new(FileMetadata::new(path, size));
     // If the meta channel is closed (pipeline tearing down), the path is
     // dropped — monitor has already decided we're done. Balance the
     // optimistic increment.
     if meta_tx.send(meta).is_err() {
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+        in_flight.dec();
     }
 }
 

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use std::collections::BTreeMap;
 use crossbeam_channel::{Receiver, Sender};
@@ -9,6 +8,7 @@ use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
 
 use crate::event::{Chunk, Event, EventData};
+use crate::stages::monitor::InFlight;
 use crate::stats::StageStats;
 use crate::stages::timewindow::{Comparison, Extractor};
 
@@ -100,7 +100,7 @@ pub fn fused_stage(
     rx: Receiver<Chunk>,
     tx: Sender<Chunk>,
     ops: Arc<Vec<PureOp>>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
 ) {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::thread::scope(|s| {
@@ -145,11 +145,8 @@ pub fn fused_stage(
                         // We don't forward the empty chunk — but we
                         // still account for the chunk's disappearance
                         // so the discover-mode monitor's in-flight
-                        // counter stays accurate. Symmetric with the
-                        // per-chunk +1 read_lines does on emit and the
-                        // -1 discover does on receive: one unit of
-                        // potential-discover-work is retired here.
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        // counter stays accurate.
+                        in_flight.dec();
                     }
                 }
             });

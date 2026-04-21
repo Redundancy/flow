@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender};
@@ -9,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::config;
 use crate::event::{Chunk, Event, FileMetadata};
+use crate::stages::monitor::InFlight;
 use crate::stats::StageStats;
 
 /// Read a whole file's bytes as a `Bytes` handle. For mmap-sized files this
@@ -41,7 +41,7 @@ fn read_bytes(meta: &FileMetadata) -> anyhow::Result<Bytes> {
 pub fn read_file_stage(
     rx: Receiver<Arc<FileMetadata>>,
     tx: Sender<Chunk>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
     stats: Arc<StageStats>,
 ) {
     rx.into_iter().par_bridge().for_each_with((tx, stats), |(tx, stats), meta| {
@@ -50,7 +50,7 @@ pub fn read_file_stage(
             Ok(b) => b,
             Err(e) => {
                 eprintln!("Warning: Failed to read {:?}: {}", meta.path, e);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                in_flight.dec();
                 return;
             }
         };
@@ -58,14 +58,14 @@ pub fn read_file_stage(
         let chunk: Chunk = vec![Event::new_raw(meta, bytes, 1)];
         // Chunk count goes up before we hand it off; file count goes down
         // after, so a brief moment sees "file + chunk" — never a gap.
-        in_flight.fetch_add(1, Ordering::AcqRel);
+        in_flight.inc();
         let ts = Instant::now();
         if tx.send(chunk).is_err() {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
+            in_flight.dec();
         }
         stats.add_send_wait(ts.elapsed());
         stats.inc_out();
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+        in_flight.dec();
     });
 }
 
@@ -73,7 +73,7 @@ pub fn read_file_stage(
 pub fn read_lines_stage(
     rx: Receiver<Arc<FileMetadata>>,
     tx: Sender<Chunk>,
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Arc<InFlight>,
     stats: Arc<StageStats>,
 ) {
     use bstr::ByteSlice;
@@ -84,7 +84,7 @@ pub fn read_lines_stage(
             Ok(b) => b,
             Err(e) => {
                 eprintln!("Warning: Failed to read {:?}: {}", meta.path, e);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                in_flight.dec();
                 return;
             }
         };
@@ -104,11 +104,11 @@ pub fn read_lines_stage(
                 let ts = Instant::now();
                 let full_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(config::chunk_size()));
                 // Each emitted chunk is a unit of potential discover work.
-                in_flight.fetch_add(1, Ordering::AcqRel);
+                in_flight.inc();
                 if tx.send(full_chunk).is_err() {
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    in_flight.dec();
                     stats.add_out(emitted);
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    in_flight.dec();
                     return;
                 }
                 stats.add_send_wait(ts.elapsed());
@@ -118,9 +118,9 @@ pub fn read_lines_stage(
         if !chunk.is_empty() {
             emitted += chunk.len() as u64;
             let ts = Instant::now();
-            in_flight.fetch_add(1, Ordering::AcqRel);
+            in_flight.inc();
             if tx.send(chunk).is_err() {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                in_flight.dec();
             }
             stats.add_send_wait(ts.elapsed());
         }
@@ -128,6 +128,6 @@ pub fn read_lines_stage(
         stats.add_out(emitted);
         // File is fully emitted — drop the file-level contribution now
         // that every chunk carries its own.
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+        in_flight.dec();
     });
 }
