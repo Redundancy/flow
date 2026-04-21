@@ -136,12 +136,12 @@ The canonical example: a deploy entrypoint that `source`s several helpers, some 
 glob("scripts/deploy.sh")
 | read_lines
 | discover(paths = {
-    if starts_with(., "source ") { split!(., " ")[1] } else { null }
+    parse_groks(., ["source %{data:path}"]).path ?? null
   })
 | search "rm -rf"
 ```
 
-`discover`'s `paths = { … }` is a VRL block — it runs against each raw line and returns either the path string to follow or `null` to ignore. The extracted path gets queued back into the read stage; the current event passes through unchanged so `search` (SIMD, operates on the raw line bytes) still sees every line of every file, including those discover pulled in. Matches print grep-style:
+`discover`'s `paths = { … }` is a VRL block — it runs against each raw line and returns either the path string to follow or `null` to ignore. `parse_groks` is Datadog-compatible grok: the pattern's `%{data:path}` names a capture, the block returns that named field, and lines that don't match yield `null` via the `??` operator. The extracted path gets queued back into the read stage; the current event passes through unchanged so `search` (SIMD, operates on the raw line bytes) still sees every line of every file, including those discover pulled in. Matches print grep-style:
 
 ```
 scripts/rollback.sh:2:rm -rf /opt/app.old
