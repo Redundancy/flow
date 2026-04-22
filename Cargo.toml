@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1.0.102"
 bstr = "1.12.1"
 bytes = "1.11.1"

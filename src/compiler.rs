@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crossbeam_channel::{bounded, unbounded, Receiver};
 use std::collections::BTreeMap;
 use dashmap::DashSet;
-use memchr::memmem::Finder;
 use vrl::compiler::Program;
 use vrl::compiler::state::ExternalEnv;
 use vrl::compiler::CompileConfig;
@@ -13,6 +12,7 @@ use crate::config;
 use crate::event::{Chunk, EventData, FileMetadata};
 use crate::stages;
 use crate::stages::fused::PureOp;
+use crate::stages::matcher::SearchMatcher;
 use crate::stages::monitor::InFlight;
 use crate::stages::timewindow::{self, Comparison};
 use crate::stats::{self, StageStats};
@@ -355,13 +355,13 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                     all_stats.push(st.clone());
                     pending_pure.push(PureOp::Filter { program, stats: st });
                 }
-                Stage::Search { pattern, context } => {
+                Stage::Search { patterns, context } => {
                     if context == 0 {
                         // Fused, zero-overhead path for the common case.
-                        let finder = Arc::new(Finder::new(pattern.as_bytes()).into_owned());
+                        let matcher = Arc::new(SearchMatcher::new(&patterns));
                         let st = StageStats::new("search", timing_enabled);
                         all_stats.push(st.clone());
-                        pending_pure.push(PureOp::Search { finder, stats: st });
+                        pending_pure.push(PureOp::Search { matcher, stats: st });
                     } else {
                         // context > 0 needs per-file state; run as its own
                         // single-worker stage (see stages/context.rs for why).
@@ -371,7 +371,7 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
                         let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                         if let Some(in_rx) = event_rx_opt.take() {
                             s.spawn(move || {
-                                stages::context::context_stage(in_rx, tx, pattern, context, st);
+                                stages::context::context_stage(in_rx, tx, patterns, context, st);
                             });
                             event_rx_opt = Some(rx);
                         } else {

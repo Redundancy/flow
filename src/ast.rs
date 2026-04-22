@@ -16,16 +16,17 @@ pub enum Stage {
         reduce: String,
     },
     Discover(String),
-    /// SIMD-accelerated literal-substring filter. Bypasses VRL entirely:
-    /// matches directly against the raw payload bytes using
-    /// `memchr::memmem::Finder` so a hit costs tens of ns instead of the
-    /// ~2.7 µs VRL `contains` path.
+    /// SIMD-accelerated literal-substring filter. Bypasses VRL entirely
+    /// — matches against the raw payload bytes. A single pattern uses
+    /// `memchr::memmem::Finder`; multiple patterns use Aho-Corasick
+    /// (one-pass multi-literal scan, same engine ripgrep uses for
+    /// literal alternations).
     ///
     /// `context` (default 0) requests grep-style surround: when > 0 the
     /// compiler routes this stage through a dedicated single-worker
     /// context stage that emits `context` lines before and `context`
     /// lines after each match in addition to the match itself.
-    Search { pattern: String, context: usize },
+    Search { patterns: Vec<String>, context: usize },
     /// Keep events whose timestamp is >= the resolved bound.
     Since { source: TimeSource, time: String },
     /// Keep events whose timestamp is <= the resolved bound.

@@ -958,6 +958,7 @@ dependencies = [
 name = "flow"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "bstr",
  "bytes",

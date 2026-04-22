@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
-use memchr::memmem::Finder;
 
 use crate::event::{Chunk, Event, EventData};
+use crate::stages::matcher::SearchMatcher;
 use crate::stats::StageStats;
 
 /// Grep-style N-lines-before / N-lines-after context around each literal
@@ -25,11 +25,11 @@ use crate::stats::StageStats;
 pub fn context_stage(
     rx: Receiver<Chunk>,
     tx: Sender<Chunk>,
-    pattern: String,
+    patterns: Vec<String>,
     context: usize,
     stats: Arc<StageStats>,
 ) {
-    let finder = Finder::new(pattern.as_bytes()).into_owned();
+    let matcher = SearchMatcher::new(&patterns);
 
     // Per-file ring buffer of the last `context` raw events. When a match
     // is seen we drain this into the output before emitting the match.
@@ -53,7 +53,7 @@ pub fn context_stage(
                 let path = event.meta.path.clone();
 
                 let is_match = match &event.data {
-                    EventData::Raw(line) => finder.find(line).is_some(),
+                    EventData::Raw(line) => matcher.is_match(line),
                     // Structured events don't go through context today —
                     // `search` (and therefore this stage) is a raw-bytes
                     // filter. Drop structured events from the context

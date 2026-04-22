@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use std::collections::BTreeMap;
 use crossbeam_channel::{Receiver, Sender};
-use memchr::memmem::Finder;
 use vrl::value::{Value, Secrets};
 use vrl::compiler::runtime::Runtime;
 use vrl::compiler::{Program, TimeZone, TargetValueRef};
 
 use crate::event::{Chunk, Event, EventData};
+use crate::stages::matcher::SearchMatcher;
 use crate::stages::monitor::InFlight;
 use crate::stats::StageStats;
 use crate::stages::timewindow::{Comparison, Extractor};
@@ -18,7 +18,7 @@ use crate::stages::timewindow::{Comparison, Extractor};
 /// worker loop.
 pub enum PureOp {
     Search {
-        finder: Arc<Finder<'static>>,
+        matcher: Arc<SearchMatcher>,
         stats: Arc<StageStats>,
     },
     Filter {
@@ -158,9 +158,9 @@ pub fn fused_stage(
 /// rewrites via `retain_mut` (dropping events that VRL maps to `null`).
 fn apply_op(op: &PureOp, events: &mut Vec<Event>, scratch: &mut WorkerScratch) {
     match op {
-        PureOp::Search { finder, .. } => {
+        PureOp::Search { matcher, .. } => {
             events.retain(|e| match &e.data {
-                EventData::Raw(line) => finder.find(line).is_some(),
+                EventData::Raw(line) => matcher.is_match(line),
                 EventData::Structured(_) => false,
             });
         }

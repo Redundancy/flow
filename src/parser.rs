@@ -109,9 +109,21 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .then_ignore(just(')').padded())
         .map(Stage::Discover);
 
+    // `search "literal"` or `search ["a", "b", "c"]`. Single form maps
+    // to a one-element vec so the runtime can unconditionally treat
+    // patterns as a list, with a fast path when len == 1.
+    let str_list = just('[')
+        .padded()
+        .ignore_then(str_val.clone().padded().separated_by(just(',').padded()))
+        .then_ignore(just(']'))
+        .padded();
+    let search_patterns = choice((
+        str_list,
+        str_val.clone().padded().map(|s| vec![s]),
+    ));
     let search_stage = text::keyword("search")
         .padded()
-        .ignore_then(str_val.clone().padded())
+        .ignore_then(search_patterns)
         .then(
             text::keyword("context")
                 .padded()
@@ -119,8 +131,8 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
                 .map(|s: String| s.parse::<usize>().unwrap())
                 .or_not(),
         )
-        .map(|(pattern, context)| Stage::Search {
-            pattern,
+        .map(|(patterns, context)| Stage::Search {
+            patterns,
             context: context.unwrap_or(0),
         });
 

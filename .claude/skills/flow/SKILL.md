@@ -44,7 +44,7 @@ One pipeline, stages joined by `|`:
 | `glob("path")` | Parallel recursive file discovery |
 | `read_lines` | Zero-copy mmap-backed line reader |
 | `read_file` | Emit one event per whole-file payload |
-| `search "literal"` | SIMD substring filter (memchr); drops non-matches before VRL |
+| `search "literal"` or `search ["a", "b", ...]` | SIMD literal-substring filter; single pattern uses `memchr::memmem`, multiple use Aho-Corasick. Any match wins. Drops non-matches before VRL |
 | `filter { VRL }` | Keep events where VRL evaluates to true |
 | `map { VRL }` | Replace the event body with VRL's result |
 | `parse_json` | Sugar for `map { . = parse_json!(.) }` — replaces `.` with the parsed JSON structure |

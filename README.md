@@ -130,24 +130,52 @@ Most search tools (grep, ripgrep, ag) operate strictly on the files you point at
 
 `discover` turns that into one pipeline stage. Extract a path from an event via VRL, and the path is fed back into the read stage. A shared dedup set prevents revisits (cycles terminate). Non-existent references are silently skipped. The pipeline closes automatically the moment no more work can arrive — no grace period, no heuristic.
 
-The canonical example: a deploy entrypoint that `source`s several helpers, some of which source others in turn. You want to know whether any transitively-sourced script contains `rm -rf` — a real security-audit question:
+The canonical example: a deploy entrypoint that `source`s several helpers, some of which source others in turn. You want to know whether any transitively-sourced script contains `rm -rf` — a real security-audit question.
+
+**Input.** A four-script corpus where `deploy.sh` sources three helpers and `logging.sh` sources one of them transitively:
+
+```
+scripts/deploy.sh
+  #!/bin/bash
+  source scripts/lib/env.sh
+  source scripts/lib/logging.sh
+  source scripts/rollback.sh
+  run_migration
+
+scripts/lib/env.sh            → export APP_HOME=/opt/app
+scripts/lib/logging.sh        → source scripts/lib/env.sh
+                              → log_info() { echo "$1"; }
+scripts/rollback.sh           → rm -rf /opt/app.old
+                              → mv /opt/app /opt/app.old
+```
+
+**Pipeline:**
 
 ```
 glob("scripts/deploy.sh")
 | read_lines
+    # .             = one line of file, as raw bytes
+    # %path         = "scripts/deploy.sh" (or whatever file we're reading)
+    # %line_number  = 1-based line number within the file
 | discover(paths = {
+    # VRL block runs per event; return the path to queue for reading,
+    # or null to ignore. For "source scripts/lib/env.sh" the block
+    # returns "scripts/lib/env.sh"; for any other line, null.
     parse_groks(., ["source %{data:path}"]).path ?? null
   })
+    # events pass through unchanged; newly-discovered paths go back
+    # to the read stage and deduped against already-seen files.
 | search "rm -rf"
+    # SIMD byte-scan against the raw line; emits each match grep-style.
 ```
 
-`discover`'s `paths = { … }` is a VRL block — it runs against each raw line and returns either the path string to follow or `null` to ignore. `parse_groks` is Datadog-compatible grok: the pattern's `%{data:path}` names a capture, the block returns that named field, and lines that don't match yield `null` via the `??` operator. The extracted path gets queued back into the read stage; the current event passes through unchanged so `search` (SIMD, operates on the raw line bytes) still sees every line of every file, including those discover pulled in. Matches print grep-style:
+**Output.** Every real file traversed once (`env.sh` deduped despite two references), cycles safe by construction, total ~8 ms for this graph:
 
 ```
-scripts/rollback.sh:2:rm -rf /opt/app.old
+scripts/rollback.sh:1:rm -rf /opt/app.old
 ```
 
-Swap the `starts_with("source ")` check for your toolchain's include syntax (`#include`, `include::`, `{% include %}`, `import`, `@import`, nginx `include`) and the same pipeline walks that dependency graph. For a four-script corpus (`deploy.sh` → `lib/env.sh`, `lib/logging.sh`, `rollback.sh`; `logging.sh` → `lib/env.sh`) the full transitive closure is traversed in ~8 ms and every real file is read exactly once — `env.sh` deduped despite being referenced twice.
+Swap `"source %{data:path}"` for your toolchain's include syntax (`"#include \"%{data:path}\""`, `"include::%{data:path}"`, `"import %{data:module}"`, nginx `"include %{data:path}"`) and the same pipeline walks that dependency graph.
 
 ## Language
 
@@ -158,7 +186,7 @@ One pipeline, stages joined by `|`:
 | `glob("path")` | Parallel recursive file discovery via `ignore::WalkBuilder` |
 | `read_lines` | mmap-backed; emits one zero-copy event per line |
 | `read_file` | Emits one event per whole-file payload |
-| `search "literal"` | SIMD substring filter; drops non-matches before any VRL |
+| `search "literal"` or `search ["a", "b", ...]` | SIMD substring filter. One literal uses `memchr::memmem`; a list uses Aho-Corasick single-pass multi-literal scan. Drops non-matches before any VRL |
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
 | `parse_json` | Sugar for `map { . = parse_json!(.) }` — parse the current `.` as JSON |
