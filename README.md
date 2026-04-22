@@ -1,23 +1,32 @@
 # flow
 
-A declarative log-analysis pipeline that runs faster than the Python an agent would have written — and that you can read in ten seconds instead of auditing.
+A declarative query engine for files — text, JSON, whatever lives on disk — with a DSL you can read in ten seconds instead of auditing, and that runs 5–200× faster than the Python or PowerShell an agent would have written instead.
 
-## Why
+When you ask a code agent "which components logged the most errors in the last hour", "find all the auth failures in these access logs", or "walk every shell script transitively sourced by deploy.sh and flag any `rm -rf`", the default answer is a Python or PowerShell script. Before running it you have to read the code and convince yourself it won't shell out, hit the network, or clobber a file. That review tax compounds with every question.
 
-When you ask a code agent "find all the auth errors in last week's logs" or "which components are slowest after 2am", it usually answers by writing Python or PowerShell. Before running it you have to read the code and convince yourself it won't shell out, hit the network, or clobber a file. That review tax compounds with every question — and the answer is almost always yes, it's safe, but you can't know that without reading it.
-
-`flow` turns the same questions into a declarative pipeline over a small DSL. The agent writes a few lines you can glance at and trust:
+`flow` turns the same questions into a pipeline of composable stages. The agent writes a few lines you can glance at:
 
 ```
-glob("logs")
-| read_lines
-| search "ERROR"
-| count
+glob("logs", name_ts="%Y-%m-%d")
+| read_lines ordered
+| since @leading "1h ago"
+| parse_json
+| count by .level, .component
+| sort by .state.count desc limit 5
 ```
 
-The DSL is a read-only sandbox. It can open files you point it at, scan their bytes, and produce aggregates. It cannot write files, spawn processes, open sockets, or evaluate arbitrary code. That means you don't audit an agent-written query for safety — it cannot do anything unsafe. You just read it to learn what it asks of your data.
+That's the top 5 (level, component) pairs by error count in the last hour, across a directory of daily-rotated logs — one screenful, every stage visible. No JSON parse happens until the time window has dropped out-of-range lines; files whose filenames say they're older than the window are never opened.
 
-It is also just faster. On a 168 MB text corpus, `flow` counts matching lines in 187 ms — **5.7× faster than the equivalent Python script, 9.5× faster than PowerShell**. On a JSON-lines corpus with a parse + group-by aggregation it is **4.8× faster than Python and 109× faster than PowerShell's `ConvertFrom-Json`** per-line path.
+**What's in the box:**
+
+- **Parallel glob + mmap line reader.** `ignore::WalkBuilder` for discovery, zero-copy `Bytes` slices for lines, chunked transport between stages, one worker pool per stage.
+- **SIMD literal search.** `memchr::memmem` (single pattern) or Aho-Corasick (a list) — drops non-matches before any VRL runs. `context N` gives you grep-style surround.
+- **Byte-level time windows.** `since` / `until` / `between` pull timestamps straight from raw bytes — no JSON parse, no VRL. Works with JSON fields, leading tokens, bracketed prefixes, or Apache CLF.
+- **Grouped folds with typed state.** `fold by <keys> init { VRL } reduce { VRL }` for arbitrary per-key accumulators; `count` and `sort … limit N` are sugar for the common shapes.
+- **Recursive discover.** Extract a file path from an event (VRL block or `.field`) and it feeds back into the reader — walk a dependency graph as one pipeline. Dedup + cycle-safe termination.
+- **Opt-in skips for rotated logs.** `glob(..., name_ts="%Y-%m-%d")` drops files outside the window before opening; `read_lines ordered` skips each file's out-of-window prefix.
+
+**A read-only sandbox, almost.** The DSL cannot write files, spawn processes, open sockets, or evaluate arbitrary code outside the constrained VRL expression surface. What it *can* do is read: today that means any file the invoking process has permission to read, so an agent-written pipeline with a path like `../../etc/passwd` would happily scan it. A workspace-scoping mode that confines reads (and `discover` follows) to the directory you launch from is planned; until then, auditing a flow script means checking the paths it names, nothing more.
 
 ## Examples
 
@@ -82,6 +91,29 @@ glob("logs")
 For JSON logs `since .ts "..."` does a SIMD needle-scan for `"ts":` and parses the integer or ISO string that follows (~5 ns/event). Text logs use positional extractors: `@leading` for "timestamp is the first token" (unix int or ISO), `@bracketed` for "first `[...]` content", `@clf` for Apache / nginx Common Log Format.
 
 Time values: relative (`"1h ago"`, `"24h ago"`, `"7d ago"`, `"now"`) or absolute (`"2024-01-15"`, `"2024-01-15T10:30:00Z"`). Relative forms are resolved once at pipeline compile time.
+
+### Narrow windows on rotated logs: `name_ts` + `ordered`
+
+The query above still opens every file in `logs/` and scans every line. For the common case of daily-rotated logs where the filename carries the date (`app-2024-01-15.log`, `access_log_20240115`) and each file is internally time-ordered, two opt-in hints collapse that cost dramatically:
+
+```
+glob("logs", name_ts="%Y-%m-%d")
+| read_lines ordered
+| between @leading "2024-03-15T10:00:00Z" .. "2024-03-15T11:00:00Z"
+| count
+```
+
+- **`name_ts="..."`** parses a chrono strftime out of each filename. Files whose name-timestamp falls outside `[since, until]` are dropped before they're opened — except for the latest pre-window file, which is always kept because it may straddle the lower boundary. **Fail-safe:** files without a parseable timestamp always pass through, so a wrong strftime silently degrades to no-pruning rather than dropping events.
+- **`read_lines ordered`** tells the reader it can skip past each file's out-of-window prefix and stop reading the moment a line falls past `until`. Small files use a linear-skip scan; larger files (≥ 1 MB) use a byte-level binary search (log₂ probes + one final sweep). **Trust-me:** if you set `ordered` on a file that isn't actually time-sorted, events can be silently dropped. Only set it when you know the invariant holds — log rotation tools generally give you this for free.
+
+Measured payoff on a synthetic year-of-daily-logs corpus (1 GB, 365 files, 1-hour window):
+
+| hints                 | elapsed | events |
+|-----------------------|--------:|-------:|
+| none (full scan)      | 227 ms  | 2084   |
+| both hints            |  52 ms  | 2084   |
+
+Counts match exactly; the speedup is pure skipped I/O. The override env var `FLOW_ORDERED_BINSEARCH_MIN` lets you tune the linear↔binsearch cutover if your extractor cost differs markedly from integer-leading (default 1 MB).
 
 ### Top 5 loudest components in the last hour
 
@@ -183,8 +215,8 @@ One pipeline, stages joined by `|`:
 
 | Stage | What it does |
 |---|---|
-| `glob("path")` | Parallel recursive file discovery via `ignore::WalkBuilder` |
-| `read_lines` | mmap-backed; emits one zero-copy event per line |
+| `glob("path")` | Parallel recursive file discovery via `ignore::WalkBuilder`. Optional `name_ts="%Y-%m-%d"` prunes files whose filename-stem timestamp is outside the pipeline's time window — fail-safe (unparseable names always pass through) |
+| `read_lines` | mmap-backed; emits one zero-copy event per line. Optional `ordered` promises per-file monotonic timestamps, letting the reader skip past out-of-window prefixes — trust-me (wrong claim silently drops events) |
 | `read_file` | Emits one event per whole-file payload |
 | `search "literal"` or `search ["a", "b", ...]` | SIMD substring filter. One literal uses `memchr::memmem`; a list uses Aho-Corasick single-pass multi-literal scan. Drops non-matches before any VRL |
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
@@ -217,6 +249,10 @@ Measured with hyperfine on Windows 11, corpora generated by the bundled `datagen
 | `search-error` (SIMD stage) | 168 MB / 3 M lines | **187 ms** | 1.07 s | 1.77 s |
 | `group-by-level` (JSON parse + fold) | 56 MB jsonl | **252 ms** | 1.22 s | 27.5 s |
 | `count-all` (100 k tiny JSON files) | ~14 MB | **773 ms** | 5.24 s | 2.37 s |
+| `time-window-1h` (`name_ts` + `ordered`) | 17 MB / 30 daily files | **21 ms** | 229 ms | 1.24 s |
+| `time-window-1h` (`name_ts` + `ordered`) | 68 MB / 60 daily files | **22 ms** | 505 ms | 4.56 s |
+
+The last row is where the two opt-in hints shine: flow's wall-clock barely moves as the corpus grows 4× (20.7 → 21.9 ms) because `name_ts` prunes 59 of 60 files before open and `read_lines ordered` skips most of the one survivor. Python and PowerShell scale linearly — they open every file.
 
 See [bench/results/BASELINE.md](bench/results/BASELINE.md) for the pre-optimization baseline and [bench/results/](bench/results) for current per-size tables.
 

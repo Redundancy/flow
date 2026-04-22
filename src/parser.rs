@@ -58,16 +58,31 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
             }),
     ));
 
+    // Optional `, name_ts="..."` trailing kwarg after the path. The comma
+    // is required (mirrors Python/Rust kwarg style); the keyword must be
+    // `name_ts` with a quoted strftime value. Anything else fails the
+    // parser so typos don't silently become no-ops.
+    let name_ts_kwarg = just(',')
+        .padded()
+        .ignore_then(text::keyword("name_ts").padded())
+        .ignore_then(just('=').padded())
+        .ignore_then(str_val.clone().padded());
     let glob = text::keyword("glob")
         .padded()
         .ignore_then(just('('))
         .ignore_then(str_val.clone().padded())
+        .then(name_ts_kwarg.or_not())
         .then_ignore(just(')'))
-        .map(Stage::Glob);
+        .map(|(path, name_ts)| Stage::Glob { path, name_ts });
 
+    // `read_lines` optionally followed by `ordered` — a bare keyword, not
+    // a kwarg. Marks the file set as time-ordered so the reader can
+    // short-circuit scans when a time-window is active. See AST doc for
+    // the correctness caveat.
     let read_lines = text::keyword("read_lines")
         .padded()
-        .map(|_| Stage::ReadLines);
+        .ignore_then(text::keyword("ordered").padded().or_not())
+        .map(|ordered| Stage::ReadLines { ordered: ordered.is_some() });
 
     let read_file = text::keyword("read_file")
         .padded()

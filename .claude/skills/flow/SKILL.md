@@ -41,8 +41,8 @@ One pipeline, stages joined by `|`:
 
 | Stage | Purpose |
 |---|---|
-| `glob("path")` | Parallel recursive file discovery |
-| `read_lines` | Zero-copy mmap-backed line reader |
+| `glob("path")` | Parallel recursive file discovery. Optional `name_ts="%Y-%m-%d"` prunes files by parsed filename timestamp (fail-safe) |
+| `read_lines` | Zero-copy mmap-backed line reader. Optional `ordered` enables prefix-skip / early-stop when the file is time-sorted (trust-me) |
 | `read_file` | Emit one event per whole-file payload |
 | `search "literal"` or `search ["a", "b", ...]` | SIMD literal-substring filter; single pattern uses `memchr::memmem`, multiple use Aho-Corasick. Any match wins. Drops non-matches before VRL |
 | `filter { VRL }` | Keep events where VRL evaluates to true |
@@ -168,6 +168,22 @@ glob("logs")
 ```
 
 Put `since` / `until` **before** `map { . = parse_json!(...) }`. It extracts the timestamp by scanning the raw bytes for `"ts":` and dropping out-of-window lines before the expensive JSON parse ever runs.
+
+### Narrow windows on rotated logs — `name_ts` + `ordered`
+
+When querying a time window across daily-rotated files, two opt-in hints skip work that a plain time filter can't:
+
+```
+glob("logs", name_ts="%Y-%m-%d")
+| read_lines ordered
+| between @leading "2024-03-15T10:00:00Z" .. "2024-03-15T11:00:00Z"
+| count
+```
+
+- `name_ts="..."` — chrono strftime parsed from each filename stem. Files clearly outside `[since, until]` are never opened. **Fail-safe**: unparseable filenames always pass through, so a wrong strftime just degrades to no-pruning.
+- `read_lines ordered` — user promise that each file's records are in timestamp order. Lets the reader skip the out-of-window prefix and stop at the upper edge. **Trust-me**: lying about order silently drops events. Only set it when log rotation guarantees order (most tools do).
+
+Use both when possible; either alone is safe to use on its own. Skip both when file timestamps aren't reliable in the filename OR records might be written out of order (concurrent writers with buffering can reorder).
 
 ### Multi-key aggregation with two counters
 

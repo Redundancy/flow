@@ -1,7 +1,25 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    Glob(String),
-    ReadLines,
+    /// Recursive file discovery.
+    ///
+    /// `name_ts` (opt-in) is a chrono strftime describing how to parse a
+    /// timestamp out of each filename's stem. When set AND the pipeline
+    /// contains a time-window stage, the glob prunes files whose filename
+    /// timestamp is outside `[since, until]` *before* they are read. The
+    /// prune is fail-safe: files without a parseable name timestamp, and
+    /// files we can't confidently place outside the window, always pass
+    /// through — a wrong strftime silently degrades to no pruning, never
+    /// to dropped events.
+    Glob { path: String, name_ts: Option<String> },
+    /// Line-oriented mmap reader.
+    ///
+    /// `ordered` (opt-in) is a user promise that each file's records are
+    /// already in timestamp order. When set AND the pipeline has a
+    /// time-window stage, the reader skips past the out-of-window prefix
+    /// and stops the moment a line falls past `until`. UNLIKE `name_ts`,
+    /// this hint is NOT fail-safe: an unordered file with `ordered` set
+    /// can silently drop events. Document at the callsite.
+    ReadLines { ordered: bool },
     ReadFile,
     Map(String),
     Filter(String),

@@ -70,18 +70,22 @@ function Run-Scenario {
 }
 
 # --- Scenarios ---------------------------------------------------------
+# `small` variants of the VRL-filter / search / chained workloads were
+# dropped: at 10 files x 10K lines the baselines finish in single-digit
+# ms, hyperfine's shell-spawn noise dominates, and the runs told us
+# nothing we couldn't read off the medium/large pairs.
+
 # count-error: cheap substring filter over text logs (VRL filter path).
-Run-Scenario count-error    text/small         small
 Run-Scenario count-error    text/medium        medium
 Run-Scenario count-error    text/large         large
 
 # search-error: same query via the SIMD search stage (memmem) — compare
 # directly against count-error to see the VRL-filter overhead.
-Run-Scenario search-error   text/small         small
 Run-Scenario search-error   text/medium        medium
 Run-Scenario search-error   text/large         large
 
-# count-all: pure discovery/open/read over many tiny JSON files.
+# count-all: pure discovery/open/read over many tiny JSON files. Small
+# (1K files) is kept because file count IS the workload here.
 Run-Scenario count-all      json-small/small   small
 Run-Scenario count-all      json-small/medium  medium
 Run-Scenario count-all      json-small/large   large
@@ -93,9 +97,16 @@ Run-Scenario group-by-level jsonl/medium       medium
 # chained: search + since + fold — exercises stage fusion (3 pure stages
 # collapse to one worker pool) and gives the runtime room to beat a
 # naive serial loop in the baseline scripts.
-Run-Scenario chained        text/small         small
 Run-Scenario chained        text/medium        medium
 Run-Scenario chained        text/large         large
+
+# time-window-1h: exercises the two opt-in hints — filename pruning via
+# `name_ts` and within-file skipping via `read_lines ordered`. Corpus is
+# daily-rotated logs (`app-YYYY-MM-DD.log`) with monotonic timestamps per
+# file, so both hints are valid. Medium crosses the binsearch threshold
+# per-file; large is where filename pruning really starts to pay.
+Run-Scenario time-window-1h time-window/medium medium
+Run-Scenario time-window-1h time-window/large  large
 
 Write-Host ""
 Write-Host "Done. Results in bench\results\*.md" -ForegroundColor Green

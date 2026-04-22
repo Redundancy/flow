@@ -14,7 +14,7 @@ use crate::stages;
 use crate::stages::fused::PureOp;
 use crate::stages::matcher::SearchMatcher;
 use crate::stages::monitor::InFlight;
-use crate::stages::timewindow::{self, Comparison};
+use crate::stages::timewindow::{self, Comparison, Extractor};
 use crate::stats::{self, StageStats};
 
 /// Build the `%` metadata kind seen by filter / map / sort / discover / fold-by
@@ -199,6 +199,86 @@ pub fn eval_init_kind(init_program: &Program) -> anyhow::Result<(Value, Kind)> {
     Ok((state, kind))
 }
 
+/// Resolved window for the `name_ts` / `ordered` optimisations.
+///
+/// Built by scanning the pipeline before spawn so glob and read can prune
+/// without opening or fully scanning every file. Carries the shared
+/// extractor plus whichever of `since` / `until` the DSL actually specified.
+/// `None` of both means there's no window and no pruning applies.
+#[derive(Clone)]
+pub struct WindowBounds {
+    pub extractor: Arc<Extractor>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+
+/// Pre-scan pipeline stages for the leading time-window and compile it into
+/// a `WindowBounds`. We take the first `Since` / `Until` / `Between` we
+/// encounter and absorb any immediately-following time-window stages whose
+/// source matches — so `since .ts X | until .ts Y` and `between .ts X .. Y`
+/// both yield both bounds. A second time-window with a *different* source
+/// is ignored (the first one wins; the later one still runs as a regular
+/// pure stage downstream).
+fn resolve_window_bounds(pipeline: &Pipeline) -> anyhow::Result<Option<WindowBounds>> {
+    let mut extractor: Option<(Arc<Extractor>, crate::ast::TimeSource)> = None;
+    let mut since: Option<i64> = None;
+    let mut until: Option<i64> = None;
+
+    for stage in &pipeline.stages {
+        match stage {
+            Stage::Since { source, time } => {
+                match &extractor {
+                    None => {
+                        extractor = Some((
+                            Arc::new(timewindow::compile_extractor(source)),
+                            source.clone(),
+                        ));
+                    }
+                    Some((_, s)) if s != source => break,
+                    _ => {}
+                }
+                let b = timewindow::resolve_time(time)?;
+                // Multiple `since` → take the tightest (max).
+                since = Some(since.map_or(b, |prev| prev.max(b)));
+            }
+            Stage::Until { source, time } => {
+                match &extractor {
+                    None => {
+                        extractor = Some((
+                            Arc::new(timewindow::compile_extractor(source)),
+                            source.clone(),
+                        ));
+                    }
+                    Some((_, s)) if s != source => break,
+                    _ => {}
+                }
+                let b = timewindow::resolve_time(time)?;
+                // Multiple `until` → take the tightest (min).
+                until = Some(until.map_or(b, |prev| prev.min(b)));
+            }
+            Stage::Between { source, from, to } => {
+                match &extractor {
+                    None => {
+                        extractor = Some((
+                            Arc::new(timewindow::compile_extractor(source)),
+                            source.clone(),
+                        ));
+                    }
+                    Some((_, s)) if s != source => break,
+                    _ => {}
+                }
+                let from_b = timewindow::resolve_time(from)?;
+                let to_b = timewindow::resolve_time(to)?;
+                since = Some(since.map_or(from_b, |prev| prev.max(from_b)));
+                until = Some(until.map_or(to_b, |prev| prev.min(to_b)));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(extractor.map(|(extractor, _)| WindowBounds { extractor, since, until }))
+}
+
 pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
     if pipeline.stages.is_empty() {
         return Ok(());
@@ -206,6 +286,10 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
 
     let timing_enabled = stats::enabled_from_env();
     let mut all_stats: Vec<Arc<StageStats>> = Vec::new();
+
+    // Resolve any leading since/until/between bounds *before* spawning
+    // glob/read. The hints on those stages need these bounds to prune.
+    let window_bounds = resolve_window_bounds(&pipeline)?;
 
     // Detect feedback-loop topology at compile time: only discover
     // pipelines need the quiescence monitor.
@@ -305,24 +389,47 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
 
         for stage in pipeline.stages {
             match stage {
-                Stage::Glob(pattern) => {
+                Stage::Glob { path: pattern, name_ts } => {
                     let tx = glob_target.clone();
                     let seen = seen.clone();
                     let in_flight = in_flight.clone();
                     let st = StageStats::new("glob", timing_enabled);
                     all_stats.push(st.clone());
+                    // Opt-in filename-timestamp prune. When both the user
+                    // provided a strftime AND the pipeline has a time window
+                    // we can resolve, glob buffers + prunes before emitting.
+                    // Otherwise it streams inline exactly as before.
+                    let prune = match (&name_ts, &window_bounds) {
+                        (Some(fmt), Some(wb)) => Some(stages::glob::NamePrune {
+                            strftime: fmt.clone(),
+                            since: wb.since,
+                            until: wb.until,
+                        }),
+                        _ => None,
+                    };
                     s.spawn(move || {
-                        stages::glob::glob_stage(&pattern, tx, seen, in_flight, st);
+                        stages::glob::glob_stage(&pattern, prune, tx, seen, in_flight, st);
                     });
                 }
-                Stage::ReadLines => {
+                Stage::ReadLines { ordered } => {
                     let (tx, rx) = bounded::<Chunk>(config::channel_depth());
                     if let Some(meta_in) = meta_rx_opt.take() {
                         let in_flight = in_flight.clone();
                         let st = StageStats::new("read_lines", timing_enabled);
                         all_stats.push(st.clone());
+                        // Only engage the ordered-skip reader when the user
+                        // opted in AND there's a resolvable window.
+                        let ordered_window = if ordered {
+                            window_bounds.as_ref().map(|wb| stages::read::OrderedWindow {
+                                extractor: wb.extractor.clone(),
+                                since: wb.since,
+                                until: wb.until,
+                            })
+                        } else {
+                            None
+                        };
                         s.spawn(move || {
-                            stages::read::read_lines_stage(meta_in, tx, in_flight, st);
+                            stages::read::read_lines_stage(meta_in, tx, ordered_window, in_flight, st);
                         });
                         event_rx_opt = Some(rx);
                     } else {
