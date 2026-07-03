@@ -275,7 +275,47 @@ printf 'glob("logs") | read_lines | count' | ./target/release/flow
 
 # With per-stage timing on stderr
 FLOW_TIMING=1 ./target/release/flow --script-file pipeline.dsl
+
+# As an MCP server on stdio (for Claude Code, Claude Desktop, etc.)
+./target/release/flow --mcp
 ```
+
+### MCP server
+
+`flow --mcp` starts a JSON-RPC 2.0 server on stdio speaking the Model Context Protocol (v2024-11-05). An LLM host can call flow directly without going through the Bash tool — no shell quoting, structured errors, structured events.
+
+Two tools are exposed:
+
+- **`flow_run({script: string})`** — runs a pipeline, returns emitted events as JSON (up to 1000 items / 1 MB, with a `truncated` flag). VRL / parse errors come back in `error.message` with macro attribution intact — the LLM never parses stderr.
+- **`flow_help()`** — returns the DSL cheat-sheet as text so the LLM can self-ground before writing its first script.
+
+Example Claude Desktop config:
+
+```json
+{
+  "mcpServers": {
+    "flow": {
+      "command": "/absolute/path/to/flow",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Sample happy-path response payload (from `flow_run`):
+
+```json
+{
+  "ok": true,
+  "event_count": 4,
+  "returned_count": 4,
+  "truncated": false,
+  "events": [
+    { "kind": "raw", "path": "src/main.rs", "line_number": 86, "line": "fn main() -> anyhow::Result<()> {\n" }
+  ]
+}
+```
+
 
 ### Reusable snippets with `macro` + `lib.flow`
 

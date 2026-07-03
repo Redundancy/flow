@@ -971,6 +971,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "rayon",
+ "serde_json",
  "vrl",
 ]
 

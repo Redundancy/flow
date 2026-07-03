@@ -310,7 +310,61 @@ fn resolve_window_bounds(pipeline: &Pipeline) -> anyhow::Result<Option<WindowBou
     Ok(extractor.map(|(extractor, _)| WindowBounds { extractor, since, until }))
 }
 
+/// Convert one runtime event into a JSON object for the Collect sink.
+/// Raw events keep their file/line context alongside the line text
+/// (UTF-8 lossy — raw log bytes aren't guaranteed to be valid UTF-8,
+/// and the LLM consumer wants a string it can display, not an error).
+/// Structured events are serialized via VRL's `Value` → `serde_json`
+/// bridge.
+fn event_to_json(event: &crate::event::Event) -> serde_json::Value {
+    use crate::event::EventData;
+    match &event.data {
+        EventData::Raw(line) => serde_json::json!({
+            "kind": "raw",
+            "path": event.meta.path.to_string_lossy(),
+            "line_number": event.line_number,
+            "line": String::from_utf8_lossy(line),
+        }),
+        EventData::Structured(val) => {
+            // vrl::value::Value serializes to serde_json::Value via
+            // Serde. Fall back to a Display-string if that ever fails
+            // (shouldn't for well-formed values).
+            let inner = serde_json::to_value(val).unwrap_or_else(|_| {
+                serde_json::Value::String(format!("{}", val))
+            });
+            serde_json::json!({
+                "kind": "structured",
+                "path": event.meta.path.to_string_lossy(),
+                "line_number": event.line_number,
+                "value": inner,
+            })
+        }
+    }
+}
+
+/// Where the pipeline's final events go. `Stdout` is the CLI default —
+/// grep-style raw events + Display-formatted structured events to
+/// stdout. `Collect` is for programmatic consumers (the MCP server):
+/// events are converted to JSON and appended to a shared buffer, up to
+/// per-count and per-byte caps. Once either cap is hit the sink keeps
+/// draining (so upstream workers don't deadlock) but stops appending
+/// and sets `truncated` so the caller can flag it in the response.
+pub enum EventSink {
+    Stdout,
+    Collect {
+        buf: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        cap_events: usize,
+        cap_bytes: usize,
+        truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        emitted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    },
+}
+
 pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
+    compile_and_run_with_sink(pipeline, EventSink::Stdout)
+}
+
+pub fn compile_and_run_with_sink(pipeline: Pipeline, sink: EventSink) -> anyhow::Result<()> {
     if pipeline.stages.is_empty() {
         return Ok(());
     }
@@ -643,34 +697,81 @@ pub fn compile_and_run(pipeline: Pipeline) -> anyhow::Result<()> {
         // `path:line_number:content`, so `search "X"` and friends produce
         // visible output by default. Status lines stay on stderr.
         if let Some(rx) = event_rx_opt {
-            s.spawn(move || {
-                use std::io::Write;
-                let stdout = std::io::stdout();
-                let mut out = std::io::BufWriter::new(stdout.lock());
-                let mut count: u64 = 0;
-                for chunk in rx {
-                    for event in chunk {
-                        match &event.data {
-                            EventData::Raw(line) => {
-                                let _ = out.write_all(&event.meta.path_bytes);
-                                let _ = out.write_all(b":");
-                                let _ = write!(out, "{}", event.line_number);
-                                let _ = out.write_all(b":");
-                                let _ = out.write_all(line);
-                                if !line.ends_with(b"\n") {
-                                    let _ = out.write_all(b"\n");
+            match sink {
+                EventSink::Stdout => {
+                    s.spawn(move || {
+                        use std::io::Write;
+                        let stdout = std::io::stdout();
+                        let mut out = std::io::BufWriter::new(stdout.lock());
+                        let mut count: u64 = 0;
+                        for chunk in rx {
+                            for event in chunk {
+                                match &event.data {
+                                    EventData::Raw(line) => {
+                                        let _ = out.write_all(&event.meta.path_bytes);
+                                        let _ = out.write_all(b":");
+                                        let _ = write!(out, "{}", event.line_number);
+                                        let _ = out.write_all(b":");
+                                        let _ = out.write_all(line);
+                                        if !line.ends_with(b"\n") {
+                                            let _ = out.write_all(b"\n");
+                                        }
+                                    }
+                                    EventData::Structured(val) => {
+                                        let _ = writeln!(out, "{}", val);
+                                    }
                                 }
-                            }
-                            EventData::Structured(val) => {
-                                let _ = writeln!(out, "{}", val);
+                                count += 1;
                             }
                         }
-                        count += 1;
-                    }
+                        let _ = out.flush();
+                        eprintln!("Pipeline finished. Emitted {} events.", count);
+                    });
                 }
-                let _ = out.flush();
-                eprintln!("Pipeline finished. Emitted {} events.", count);
-            });
+                EventSink::Collect {
+                    buf,
+                    cap_events,
+                    cap_bytes,
+                    truncated,
+                    emitted,
+                } => {
+                    s.spawn(move || {
+                        use std::sync::atomic::Ordering;
+                        let mut bytes_accum: usize = 0;
+                        for chunk in rx {
+                            for event in chunk {
+                                emitted.fetch_add(1, Ordering::Relaxed);
+                                if truncated.load(Ordering::Relaxed) {
+                                    // Cap already hit — keep draining so
+                                    // upstream workers don't block on the
+                                    // channel, but stop appending.
+                                    continue;
+                                }
+                                let value = event_to_json(&event);
+                                // Rough byte accounting via the JSON
+                                // serialization length. Cheaper than a
+                                // second walk and tight enough for a cap
+                                // that's a safety valve, not a budget.
+                                let approx_len = serde_json::to_string(&value)
+                                    .map(|s| s.len())
+                                    .unwrap_or(0);
+                                let mut guard = match buf.lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                if guard.len() + 1 > cap_events
+                                    || bytes_accum + approx_len > cap_bytes
+                                {
+                                    truncated.store(true, Ordering::Relaxed);
+                                    continue;
+                                }
+                                guard.push(value);
+                                bytes_accum += approx_len;
+                            }
+                        }
+                    });
+                }
+            }
         } else if let Some(rx) = meta_rx_opt {
             s.spawn(move || {
                 let mut count: u64 = 0;

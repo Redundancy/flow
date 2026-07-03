@@ -2,6 +2,7 @@ mod ast;
 mod compiler;
 mod config;
 mod event;
+mod mcp;
 mod parser;
 mod preprocess;
 mod stages;
@@ -30,6 +31,13 @@ struct Args {
     /// stdin explicitly. If omitted entirely and stdin is a pipe, the
     /// script is read from stdin automatically.
     script_pos: Option<String>,
+
+    /// Start an MCP (Model Context Protocol) server on stdio, exposing
+    /// `flow_run` and `flow_help` tools. When set, all other script
+    /// arguments are ignored; the process becomes a JSON-RPC server
+    /// speaking newline-delimited messages on stdin/stdout.
+    #[arg(long)]
+    mcp: bool,
 }
 
 fn read_stdin() -> anyhow::Result<String> {
@@ -82,6 +90,14 @@ fn main() -> anyhow::Result<()> {
     rayon::ThreadPoolBuilder::new()
         .build_global()
         .unwrap_or(());
+
+    // MCP mode short-circuits the normal script-loading path — the
+    // server owns stdin/stdout and runs pipelines per tool call. The
+    // rayon pool is already initialised above, so per-request runs
+    // reuse it without re-init cost.
+    if args.mcp {
+        return mcp::run_stdio_server();
+    }
 
     let start_time = Instant::now();
 
