@@ -261,15 +261,106 @@ See [bench/results/BASELINE.md](bench/results/BASELINE.md) for the pre-optimizat
 ```
 cargo build --release
 
-# Inline (short)
-./target/release/flow --script 'glob("logs") | read_lines | search "ERROR" | fold by init { .count = 0 } reduce { .count = .count + 1 }'
+# Inline (positional — the LLM-friendly form)
+./target/release/flow 'glob("logs") | read_lines | search "ERROR" | count'
 
-# From a file (recommended for multi-line)
+# On stdin (auto-detected when stdin is a pipe; `-` also works explicitly)
+printf 'glob("logs") | read_lines | count' | ./target/release/flow
+
+# From a file
 ./target/release/flow --script-file pipeline.dsl
+
+# Also still available
+./target/release/flow --script 'glob("logs") | read_lines | count'
 
 # With per-stage timing on stderr
 FLOW_TIMING=1 ./target/release/flow --script-file pipeline.dsl
 ```
+
+### Reusable snippets with `macro` + `lib.flow`
+
+Common VRL fragments — counters, seed states, parameterised filters — can be defined once and referenced by name. If a file called `lib.flow` exists in the current directory it's auto-loaded, so shared snippets are available without an `include` line.
+
+```
+# lib.flow — shared snippets
+macro seed_count     = { .count = 0 }
+macro bump_count     = { .count = .count + 1 }
+macro at_least(n)    = { int!(.latency_ms) >= $n }
+
+# then in any script run from this directory
+glob("logs")
+| read_lines
+| parse_json
+| filter &at_least(1000)
+| fold by .component init &seed_count reduce &bump_count
+| sort by .state.count desc limit 5
+```
+
+- **Invocation is bracket-free at stage-body position.** `filter &at_least(1000)` — not `filter { &at_least(1000) }`.
+- **`macro` is textual substitution, not a function.** No lexical scope, no single-evaluation of args, no recursion.
+- **`include "path"`** pulls in another `.flow` file (relative to the including file). Idempotent — including the same file twice is a no-op.
+- **Bad-VRL errors point at the macro.** If a macro body has a VRL syntax error, the compile error names the offending macro and its declaration site (e.g. `(via macro `at_least` at lib.flow:3)`) — no grepping the library.
+
+#### Compose at the pipe boundary, not inside a block
+
+Macros are stage-body-only by design. **AND-compose filters by chaining them; sequence transforms by chaining maps.** Each pipe boundary is a fresh VRL block, so the macros never mix operator-precedence with each other or with inline VRL.
+
+```
+# lib.flow
+macro live_only          = { bool!(.live) }
+macro slow(ms)           = { int!(.latency_ms) > $ms }
+macro us_traffic         = { starts_with(string!(.region), "us-") }
+macro parse_ts           = { .ts_ms = to_unix_timestamp!(parse_timestamp!(.ts, "%Y-%m-%dT%H:%M:%S%.fZ")) }
+macro drop_stack         = { del(.stack_trace) }
+
+# Query: slow live US requests, normalised
+glob("logs")
+| read_lines
+| parse_json
+| filter &live_only        # ← AND-compose by chaining
+| filter &us_traffic
+| filter &slow(1000)
+| map &parse_ts            # ← sequence transforms
+| map &drop_stack
+| count by .component
+```
+
+**What doesn't work** — and what to write instead:
+
+- Trying to AND two macros inside one filter body:
+
+  ```
+  # ✗ Nested braces — the preprocessor catches this and hints at the fix
+  filter { &live_only && &slow(1000) }
+
+  # ✓ Chain the filters instead
+  filter &live_only | filter &slow(1000)
+  ```
+
+- Building an AND combinator as a macro:
+
+  ```
+  # ✗ Don't
+  macro and(a, b) = { $a && $b }
+  filter &and(bool!(.live), int!(.latency_ms) > 1000)
+
+  # ✓ The pipeline IS the AND combinator
+  filter &live_only | filter &slow(1000)
+  ```
+
+- Trying to sequence two transforms inside one map body:
+
+  ```
+  # ✗ Nested braces again
+  map { &parse_ts; &drop_stack }
+
+  # ✓ Chain the maps
+  map &parse_ts | map &drop_stack
+  ```
+
+The pipeline stages are the composition operators. `filter` chains as AND. `map` chains as function composition. `fold init` / `fold reduce` each take a single macro because a fold is one operation with two named slots. If you find yourself wanting to compose macros *inside* one stage body, that's the signal to split the stage.
+
+For OR-shaped filters, either write the disjunction inline (`filter { .a || .b }` — no macros needed) or build a single macro that captures the compound predicate: `macro live_or_test = { bool!(.live) || bool!(.test_mode) }`.
 
 Output: structured aggregates (fold results) go to stdout; diagnostics go to stderr. Raw events are drained silently so that filter/map pipelines aren't bottlenecked by terminal I/O.
 

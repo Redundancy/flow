@@ -29,6 +29,37 @@ fn event_metadata_kind() -> Kind {
     Kind::object(fields)
 }
 
+/// Scan the (already-preprocessed) VRL source for the source-attribution
+/// comments the preprocessor injects at each macro expansion — lines of
+/// the form `# from PATH:LINE (macro NAME)`. Returns a short suffix
+/// like `\n  (via macro `foo` at lib.flow:3)` for the compile-error
+/// message. Empty if the source has no expansions (i.e. inline VRL —
+/// the existing diagnostic caret is already sufficient).
+fn macro_attribution(src: &str) -> String {
+    let mut out = String::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("# from ") {
+            out.push_str("\n  (via macro ");
+            // rest = "PATH:LINE (macro NAME)" — pull NAME and the
+            // "PATH:LINE" prefix apart for a compact one-liner.
+            if let Some(paren) = rest.find("(macro ") {
+                let origin = rest[..paren].trim();
+                let name_part = &rest[paren + "(macro ".len()..];
+                let name = name_part.trim_end_matches(')').trim();
+                out.push('`');
+                out.push_str(name);
+                out.push_str("` at ");
+                out.push_str(origin);
+            } else {
+                out.push_str(rest.trim());
+            }
+            out.push(')');
+        }
+    }
+    out
+}
+
 pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
     let builtins = vrl::stdlib::all();
 
@@ -53,7 +84,7 @@ pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Compilation Error:\n{}{}", formatter, macro_attribution(src));
         }
     }
 }
@@ -81,7 +112,7 @@ pub fn compile_vrl_for_fold_init(src: &str) -> anyhow::Result<Program> {
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Fold Init Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Fold Init Compilation Error:\n{}{}", formatter, macro_attribution(src));
         }
     }
 }
@@ -112,7 +143,7 @@ pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Resu
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Fold Reduce Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Fold Reduce Compilation Error:\n{}{}", formatter, macro_attribution(src));
         }
     }
 }
@@ -143,7 +174,7 @@ pub fn compile_vrl_for_discover_path(src: &str) -> anyhow::Result<Program> {
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Discover Path Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Discover Path Compilation Error:\n{}{}", formatter, macro_attribution(src));
         }
     }
 }
@@ -169,7 +200,7 @@ pub fn compile_vrl_for_sort_key(src: &str) -> anyhow::Result<Program> {
         }
         Err(errs) => {
             let formatter = vrl::diagnostic::Formatter::new(src, errs).colored();
-            anyhow::bail!("VRL Sort Key Compilation Error:\n{}", formatter);
+            anyhow::bail!("VRL Sort Key Compilation Error:\n{}{}", formatter, macro_attribution(src));
         }
     }
 }
