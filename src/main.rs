@@ -7,6 +7,7 @@ mod parser;
 mod preprocess;
 mod stages;
 mod stats;
+mod yaml_ext;
 
 use clap::Parser;
 use std::io::{IsTerminal, Read};

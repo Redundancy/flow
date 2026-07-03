@@ -17,6 +17,18 @@ use crate::stages::monitor::InFlight;
 use crate::stages::timewindow::{self, Comparison, Extractor};
 use crate::stats::{self, StageStats};
 
+/// The builtin VRL function set every compile site uses: VRL's own
+/// stdlib plus flow's custom additions (`parse_yaml`, `parse_frontmatter`
+/// — see [`crate::yaml_ext`]). Centralized so the five `compile_vrl_*`
+/// functions below don't each have to remember to register new
+/// extensions individually.
+fn flow_builtins() -> Vec<Box<dyn vrl::compiler::Function>> {
+    let mut fns = vrl::stdlib::all();
+    fns.push(Box::new(crate::yaml_ext::ParseYaml));
+    fns.push(Box::new(crate::yaml_ext::ParseFrontmatter));
+    fns
+}
+
 /// Build the `%` metadata kind seen by filter / map / sort / discover / fold-by
 /// VRL programs. We put file-level facts here — path, size of the file, and
 /// the 1-based line number of this event — so replacing `.` via a map never
@@ -61,7 +73,7 @@ fn macro_attribution(src: &str) -> String {
 }
 
 pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
+    let builtins = flow_builtins();
 
     // `.` can be anything: bytes for a raw read_lines event, or whatever the
     // user's prior map / parse_json set it to. Permissive target keeps the
@@ -94,7 +106,7 @@ pub fn compile_vrl(src: &str) -> anyhow::Result<Program> {
 /// empty object and the target starts as an empty object that the init
 /// program populates.
 pub fn compile_vrl_for_fold_init(src: &str) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
+    let builtins = flow_builtins();
 
     let target_kind = Kind::any_object();
     let metadata_kind = Kind::object(BTreeMap::new());
@@ -124,7 +136,7 @@ pub fn compile_vrl_for_fold_init(src: &str) -> anyhow::Result<Program> {
 /// because reduce fundamentally needs both state (target) and event
 /// (metadata) and we have only two slots.
 pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
+    let builtins = flow_builtins();
 
     // Metadata in reduce is the incoming event body. Users reach file-level
     // fields via an upstream `map { .path = %path }` — rare in practice.
@@ -156,7 +168,7 @@ pub fn compile_vrl_for_fold_reduce(src: &str, target_kind: Kind) -> anyhow::Resu
 /// a post-map structured `.` is still possible — users coerce
 /// explicitly with `.foo` access and `!` if the type narrows.
 pub fn compile_vrl_for_discover_path(src: &str) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
+    let builtins = flow_builtins();
 
     let target_kind = Kind::bytes();
     let metadata_kind = event_metadata_kind();
@@ -184,7 +196,7 @@ pub fn compile_vrl_for_discover_path(src: &str) -> anyhow::Result<Program> {
 /// statically known — nested paths like `.state.count` resolve
 /// dynamically at runtime.
 pub fn compile_vrl_for_sort_key(src: &str) -> anyhow::Result<Program> {
-    let builtins = vrl::stdlib::all();
+    let builtins = flow_builtins();
     let target_kind = Kind::any();
     let metadata_kind = event_metadata_kind();
     let external = ExternalEnv::new_with_kind(target_kind, metadata_kind);

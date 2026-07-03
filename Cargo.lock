@@ -972,6 +972,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "serde_json",
+ "serde_yaml_ng",
  "vrl",
 ]
 

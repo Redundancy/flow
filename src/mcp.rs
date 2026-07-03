@@ -320,6 +320,7 @@ STAGES
   until  @leading|@bracketed|@clf|.field "TIME"
   between SRC "FROM" .. "TO"
   parse_json                           Sugar: `. = parse_json!(.)`.
+  parse_frontmatter                    Sugar: `. = parse_frontmatter!(.)`. See below.
   filter { VRL_BOOL_EXPR }
   map    { VRL_ASSIGNMENTS }
   count [by .a, .b, %meta]             Sugar for a counter fold.
@@ -330,7 +331,17 @@ STAGES
 VRL BLOCKS
   `.` = event body (mutable in map/reduce/init).
   `%` = file metadata: %path, %line_number, %size.
-  Fallible ops need `!` (int!, string!, parse_json!) or `??` fallback.
+  Fallible ops need `!` (int!, string!, parse_json!, parse_yaml!) or `??` fallback.
+
+YAML (flow extensions, not VRL stdlib)
+  parse_yaml!(.)                        General YAML parse, like parse_json! for YAML.
+  parse_frontmatter!(.)                 Splits a leading `---`-fenced YAML block from
+                                         its body: { "frontmatter": <yaml|null>, "body": "..." }.
+                                         Opening fence must be line 1, exactly `---`.
+                                         Closing fence: first later line that's exactly
+                                         `---` or `...`. No fence pair -> frontmatter: null,
+                                         body: whole file (never errors on plain markdown).
+  Example: glob("posts") | read_file | parse_frontmatter | filter { !bool!(.frontmatter.draft) }
 
 TIME
   Relative: "1h ago", "24h ago", "7d ago", "now".
@@ -358,4 +369,5 @@ EXAMPLES
   glob("logs") | read_lines | search "ERROR" | count
   glob("logs") | read_lines | since @leading "1h ago" | parse_json | count by .component
   glob("logs") | read_lines | parse_json | fold by .component init { .n = 0 } reduce { .n = .n + 1 }
+  glob("posts") | read_file | parse_frontmatter | filter { !bool!(.frontmatter.draft) } | count
 "#;

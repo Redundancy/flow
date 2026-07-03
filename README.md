@@ -222,6 +222,7 @@ One pipeline, stages joined by `|`:
 | `filter { VRL }` | Keep events where the VRL body evaluates to `true` |
 | `map { VRL }` | Replace the event body with the VRL result |
 | `parse_json` | Sugar for `map { . = parse_json!(.) }` — parse the current `.` as JSON |
+| `parse_frontmatter` | Sugar for `map { . = parse_frontmatter!(.) }` — split a leading `---`-fenced YAML block from its body. See below |
 | `discover(paths = <field-or-block>)` | Feed new file paths back into the pipeline. Value is a `.field` accessor, or an inline `{ VRL }` block returning a path string (single), array of strings, or `null` to ignore |
 | `fold by <fields> init { VRL } reduce { VRL }` | Grouped aggregation with a typed initial state |
 | `count [by <fields>]` | Sugar for the most common fold shape — `.count = .count + 1` |
@@ -231,6 +232,26 @@ One pipeline, stages joined by `|`:
 | `between <source> "<from>" .. "<to>"` | Sugar for `since … \| until …` — one visual unit for a bounded interval |
 
 `<source>` is either `.field` (JSON needle scan), `@leading` (first token on the line), `@bracketed` (first `[...]` content), or `@clf` (Apache Common Log Format).
+
+### YAML
+
+`parse_yaml!(.)` is the YAML analogue of `parse_json!(.)` — a general-purpose VRL function, useful for `.yaml` config files, Kubernetes manifests, CI configs, `docker-compose.yml`, anything beyond markdown:
+
+```
+glob("k8s") | read_file | filter { .name == "*.yaml" } | map { . = parse_yaml!(.) } | filter { .kind == "Deployment" }
+```
+
+**Markdown frontmatter** — Jekyll/Hugo/Zola/Astro/mkdocs style, a `---`-fenced YAML block at the top of a file — gets a dedicated function and stage sugar, `parse_frontmatter`, rather than being a `parse_yaml` + manual-split recipe:
+
+```
+glob("posts") | read_file | parse_frontmatter | filter { !bool!(.frontmatter.draft) } | count
+```
+
+`parse_frontmatter!(.)` returns `{ "frontmatter": <parsed yaml or null>, "body": "<remaining text>" }`. Fence detection is line-based, not a blind string split, so it's precise about what counts as a fence:
+
+- The **opening** fence must be the file's first line, consisting of exactly `---` (trailing whitespace tolerated, optional leading UTF-8 BOM).
+- The **closing** fence is the first subsequent line that is exactly `---` or `...` (both are valid YAML end-of-document markers) — a `---` appearing mid-line, indented inside a YAML block scalar, or later in the body as a markdown horizontal rule, is never mistaken for a fence.
+- A file with no opening fence, or an opening fence with no matching close, yields `{frontmatter: null, body: <whole file>}` rather than an error — a mixed corpus of frontmatter and plain markdown files needs no pre-filtering stage.
 
 Events travel between stages in chunks of 1024 across bounded channels, with parallel workers per stage. Set `FLOW_TIMING=1` to get a per-stage events-in/out / work-time / send-wait / recv-wait breakdown on stderr.
 

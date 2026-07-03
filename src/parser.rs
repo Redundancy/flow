@@ -193,6 +193,14 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         .padded()
         .map(|_| Stage::Map(". = parse_json!(.)".to_string()));
 
+    // `parse_frontmatter` lowers the same way `parse_json` does — sugar
+    // for a `map` that replaces `.` with the parsed
+    // `{ frontmatter, body }` shape. `parse_frontmatter!` is a flow
+    // extension (src/yaml_ext.rs), not VRL stdlib.
+    let parse_frontmatter_stage = text::keyword("parse_frontmatter")
+        .padded()
+        .map(|_| Stage::Map(". = parse_frontmatter!(.)".to_string()));
+
     // `count` is pure sugar: `count` alone → `fold by init { .count = 0 }
     // reduce { .count = .count + 1 }`; `count by .level` adds the
     // grouping keys. Lowered at parse time so the runtime sees a plain
@@ -264,6 +272,7 @@ pub fn parser() -> impl Parser<char, Pipeline, Error = Simple<char>> {
         until_stage,
         between_stage,
         parse_json_stage,
+        parse_frontmatter_stage,
         count_stage,
         sort_stage,
     ));
