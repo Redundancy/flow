@@ -1,0 +1,80 @@
+name: release
+
+# Tag-triggered release: push a `v*` tag (e.g. `v0.1.0`) and this builds
+# `flow` for linux-x86_64 and windows-x86_64, archives each with README.md,
+# and attaches both to a GitHub Release with the tag's name.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # needed for action-gh-release to create the Release
+
+jobs:
+  build:
+    name: build-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release --bin flow --target ${{ matrix.target }}
+
+      # Stage artifact into a versioned directory. Name follows
+      # `flow-<tag>-<target>` so downloads are self-describing.
+      - name: Stage artifact (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          staging="flow-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$staging"
+          cp "target/${{ matrix.target }}/release/flow" "$staging/"
+          strip "$staging/flow"
+          cp README.md "$staging/"
+          tar czf "${staging}.tar.gz" "$staging"
+          echo "ASSET=${staging}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Stage artifact (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $staging = "flow-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/flow.exe" $staging/
+          Copy-Item README.md $staging/
+          Compress-Archive -Path $staging -DestinationPath "$staging.zip"
+          "ASSET=$staging.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Each matrix leg uploads its own asset. softprops/action-gh-release
+      # creates the release on the first call and appends on subsequent ones,
+      # so both platforms land on the same release without coordination.
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ASSET }}
+          fail_on_unmatched_files: true
