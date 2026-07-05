@@ -1,13 +1,4 @@
-mod ast;
-mod compiler;
-mod config;
-mod event;
-mod mcp;
-mod parser;
-mod preprocess;
-mod stages;
-mod stats;
-mod yaml_ext;
+use flow::{compiler, mcp, parser, preprocess};
 
 use clap::Parser;
 use std::io::{IsTerminal, Read};

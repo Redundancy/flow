@@ -337,6 +337,51 @@ Sample happy-path response payload (from `flow_run`):
 }
 ```
 
+### Using flow as a Rust library
+
+The `flow` crate builds both the CLI binary and a library (`src/lib.rs`) — a Rust program can embed the pipeline engine directly instead of shelling out or going through MCP:
+
+```toml
+[dependencies]
+flow = { path = "../flow" }  # or a git dependency once published
+```
+
+```rust
+let pipeline = flow::parse(r#"glob("logs") | read_lines | search "ERROR" | count"#)?;
+flow::compile_and_run(pipeline)?;
+```
+
+`compile_and_run` prints to stdout exactly like the CLI. To capture events programmatically instead — the common case for embedding — use `compile_and_run_with_sink` with `EventSink::Collect`, the same mechanism the MCP server (`src/mcp.rs`) uses internally:
+
+```rust
+use flow::EventSink;
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+let pipeline = flow::parse(r#"glob("logs") | read_lines | parse_json | count by .component"#)?;
+let buf = Arc::new(Mutex::new(Vec::new()));
+let truncated = Arc::new(AtomicBool::new(false));
+let emitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+flow::compile_and_run_with_sink(pipeline, EventSink::Collect {
+    buf: buf.clone(), cap_events: 1000, cap_bytes: 1_000_000, truncated, emitted,
+})?;
+let events = buf.lock().unwrap(); // Vec<serde_json::Value>
+```
+
+Scripts using `include` / `macro` directives need a preprocessor pass before `parse` — `flow::preprocess::expand(script, origin, cwd)` — which the CLI does automatically; library callers that skip it just get plain DSL with no macro/include support.
+
+**Building a `Pipeline` without parsing DSL text** — `Stage` and `Pipeline` are plain public types, so you can always construct one by hand (`Pipeline { stages: vec![Stage::Glob { path: "logs".into(), name_ts: None }, ...] }`). `PipelineBuilder` wraps that in a fluent API with one method per stage, plus the same sugar the DSL parser lowers at parse time (`count`, `parse_json`, `parse_frontmatter`):
+
+```rust
+let pipeline = flow::PipelineBuilder::new()
+    .glob("logs")
+    .read_lines()
+    .search("ERROR")
+    .count()
+    .build();
+flow::compile_and_run(pipeline)?;
+```
+
+`.stage(Stage::Whatever { .. })` is an escape hatch for any shape without a named method yet. A test (`builder::tests::builder_matches_parser_sugar`) pins each sugar method's output to exactly what `parser::parse` produces for the equivalent DSL script, so the two surfaces can't silently drift apart.
 
 ### Reusable snippets with `macro` + `lib.flow`
 
@@ -441,7 +486,7 @@ powershell -File bench/run.ps1 -Workload count-error
 
 ## Status
 
-Working: `glob`, `read_lines`, `read_file`, `search`, `filter`, `map`, `fold` (init / reduce). Chunked transport, zero-copy event plumbing, SIMD literal search, per-stage instrumentation.
+Working: `glob`, `read_lines`, `read_file`, `search`, `filter`, `map`, `fold` (init / reduce). Chunked transport, zero-copy event plumbing, SIMD literal search, per-stage instrumentation. Ships as both a CLI binary and a Rust library (`src/lib.rs`) — see "Using flow as a Rust library" above.
 
 Planned ([TODO.md](TODO.md)): stage fusion for adjacent pure-CPU stages, a no-VRL fast path for `count`-shaped accumulators, and the `Stage::Discover` capability for dynamically feeding new paths back into `glob`.
 
